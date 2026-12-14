@@ -1,0 +1,902 @@
+"""
+自上而下井身结构设计：计算开次及各层套管鞋下入深度。
+采用普通函数、Pandas、NumPy，不使用自定义数据类。
+与 design_parameters.py 放在同一目录。
+设置 WELL_ID 后运行：python top_down_casing_design.py
+直接使用本井数据库完整有效数据行的实际 MD（m）作为 DataFrame 索引。
+不建立整数深度编号；MD 间距采用 Decimal 精确比较。
+读取本井 SQLite 数据时只读；设计完成后可事务写回 section_no。
+不插值、不重采样、不要求固定采样间隔。
+必封点独立读取；拟选鞋深缺少有效压力数据时停止设计，不自动移动。
+保留原三压力选深及诊断逻辑；几何选深完成不等于工程安全通过。
+"""
+
+# ============================================================
+# 第一部分：导入模块、指定本井井号
+# ============================================================
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from decimal import Decimal, InvalidOperation
+
+import numpy as np
+import pandas as pd
+
+# 本井井号，即 current_well.db 中实际存在的井表名。
+WELL_ID = "A01"
+
+# 如需显式指定路径，改为 Path(r"实际数据库路径")；
+# None 表示沿用 connection / current_well_database 中的路径。
+CURRENT_DB_PATH = None
+
+# 完整设计结束后，自动写回各套管鞋 MD 对应的 section_no。
+WRITE_RESULTS_TO_DB = True
+
+# 默认不写入三压力复核未通过的几何设计方案。
+# 仅在工程人员明确需要保存待复核方案时，才可设为 True；
+# section_no 本身不能区分待复核方案与已审核方案。
+ALLOW_UNPASSED_WRITEBACK = False
+
+PRESSURE_COLUMNS = ["MD", "TVD", "RHO_P", "RHO_C", "RHO_F"]
+
+
+# ============================================================
+# 第二部分：从本井 SQLite 数据库独立读取压力数据和必封点
+# ============================================================
+def get_current_db_path():
+    """优先使用统一连接模块，也兼容原本井建库模块。
+
+    运行环境须能导入 connection 或 current_well_database。
+    若数据库目录未加入搜索路径，请在 PyCharm 将其设置为 Sources Root。
+    """
+    try:
+        from connection import CURRENT_WELL_DB_PATH
+    except ImportError:
+        from current_well_database import DB_PATH as CURRENT_WELL_DB_PATH
+
+    return Path(CURRENT_WELL_DB_PATH).resolve()
+
+
+def read_well_data(well_id, db_path=None, TD_MD=None):
+    """同一只读事务内分别读取压力采样行及全部必封点。"""
+    if not isinstance(well_id, str) or not well_id.strip() or "\\x00" in well_id:
+        raise ValueError("本井井号不能为空或包含空字符。")
+    well_id = well_id.strip()
+    db_path = get_current_db_path() if db_path is None else Path(db_path).resolve()
+    if not db_path.is_file():
+        raise FileNotFoundError(f"本井数据库不存在：{db_path}")
+
+    table = '"' + well_id.replace('"', '""') + '"'
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro",
+                                 uri=True, timeout=30)) as conn:
+        conn.execute("BEGIN")
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (well_id,)
+        ).fetchone() is None:
+            raise ValueError(f"本井数据库中不存在井表：{well_id}")
+
+        columns = {row[1].casefold() for row in
+                   conn.execute(f"PRAGMA table_info({table})")}
+        required = PRESSURE_COLUMNS + ["mandatory_seal_point"]
+        missing = [c for c in required if c.casefold() not in columns]
+        if missing:
+            raise ValueError("本井井表缺少字段：" + "、".join(missing))
+
+        depth_filter = ""
+        params = ()
+        if TD_MD is not None:
+            depth_filter = " AND MD <= ?"
+            params = (validate_MD(TD_MD, "TD_MD"),)
+
+        # 三压力均为空的网格行不读取；部分缺失的行留待有效性筛选。
+        sql = (
+            f"SELECT MD, TVD, RHO_P, RHO_C, RHO_F FROM {table} "
+            "WHERE (RHO_P IS NOT NULL OR RHO_C IS NOT NULL "
+            "OR RHO_F IS NOT NULL)" + depth_filter + " ORDER BY MD"
+        )
+        pressure_data = pd.read_sql_query(sql, conn, params=params)
+
+        # 必封点不依赖压力数据是否完整，不能跟随压力空行被删除。
+        invalid_flag = conn.execute(
+            f"SELECT MD FROM {table} WHERE "
+            "(mandatory_seal_point IS NULL OR mandatory_seal_point NOT IN (0, 1))"
+            + depth_filter + " LIMIT 1", params
+        ).fetchone()
+        if invalid_flag is not None:
+            raise ValueError(f"MD={invalid_flag[0]} m 的必封点标记无效。")
+
+        rows = conn.execute(
+            f"SELECT MD FROM {table} WHERE mandatory_seal_point = 1"
+            + depth_filter + " ORDER BY MD", params
+        ).fetchall()
+        db_seal_points_MD = [validate_MD(row[0], "数据库必封点 MD") for row in rows]
+
+    if pressure_data.empty:
+        raise ValueError(f"本井 {well_id} 没有可读取的三压力数据。")
+    return pressure_data, db_seal_points_MD
+
+
+# ============================================================
+# 第三部分：设计参数校验及 MD 精确间距计算
+# ============================================================
+def validate_MD(MD, name="MD"):
+    """校验实际 MD，不要求固定采样间隔。"""
+    try:
+        if isinstance(MD, (bool, np.bool_)):
+            raise ValueError
+        value = Decimal(str(MD))
+        if not value.is_finite() or value < 0:
+            raise ValueError
+        result = float(value)
+        if not np.isfinite(result) or Decimal(str(result)) != value:
+            raise ValueError
+        return result
+    except (InvalidOperation, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name}={MD!r} 必须为有限非负测深。") from exc
+
+
+def MD_distance(deeper_MD, shallower_MD):
+    """直接以实际 MD(m) 求差，返回 Decimal，避免 200 m 边界误判。"""
+    return Decimal(str(deeper_MD)) - Decimal(str(shallower_MD))
+
+
+def finite_number(value, name, positive=False):
+    """校验压力、密度及安全附加值；返回普通浮点数。"""
+    try:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError
+        value_float = float(value)
+        if (not np.isfinite(value_float) or value_float < 0
+                or (positive and value_float == 0)):
+            raise ValueError
+        return value_float
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name}={value!r} 不是有效数值。") from exc
+
+
+def validate_depth_parameters(first_casing_shoe_MD, TD_MD,
+                              min_casing_shoe_spacing_MD,
+                              manual_mandatory_seal_points_MD):
+    first_casing_shoe_MD = validate_MD(first_casing_shoe_MD, "first_casing_shoe_MD")
+    TD_MD = validate_MD(TD_MD, "TD_MD")
+    min_casing_shoe_spacing_MD = validate_MD(
+        min_casing_shoe_spacing_MD, "min_casing_shoe_spacing_MD"
+    )
+    if not (0 < first_casing_shoe_MD <= TD_MD and min_casing_shoe_spacing_MD > 0):
+        raise ValueError("要求 0 < 一开鞋深 <= TD_MD，且最小套管鞋间距 > 0。")
+    if not isinstance(manual_mandatory_seal_points_MD, (list, tuple)):
+        raise ValueError("人工必封点必须为列表或元组。")
+    for MD in manual_mandatory_seal_points_MD:
+        if validate_MD(MD, "人工必封点 MD") > TD_MD:
+            raise ValueError(f"人工必封点 {MD} m 超过 TD_MD。")
+
+    return first_casing_shoe_MD, TD_MD, min_casing_shoe_spacing_MD
+
+
+# ============================================================
+# 第四部分：校验本井数据，建立设计压力曲线
+# ============================================================
+def prepare_well_data(well_data, first_casing_shoe_MD, TD_MD, delta_rho, S_f):
+    """仅保留完整、有限且有效的原始压力采样行，建立设计曲线。"""
+    first_casing_shoe_MD = validate_MD(first_casing_shoe_MD, "first_casing_shoe_MD")
+    TD_MD = validate_MD(TD_MD, "TD_MD")
+    if not 0 < first_casing_shoe_MD <= TD_MD:
+        raise ValueError("要求 0 < 一开鞋深 <= TD_MD。")
+
+    data = well_data[PRESSURE_COLUMNS].copy()
+    for column in PRESSURE_COLUMNS:
+        data[column] = pd.to_numeric(data[column], errors="coerce")
+
+    pressure_fields = ["TVD", "RHO_P", "RHO_C", "RHO_F"]
+    in_interval = (
+        np.isfinite(data["MD"])
+        & (data["MD"] >= first_casing_shoe_MD)
+        & (data["MD"] <= TD_MD)
+    )
+    interval = data.loc[in_interval].copy()
+    valid = (
+        np.isfinite(interval[pressure_fields]).all(axis=1)
+        & (interval[pressure_fields] > 0).all(axis=1)
+    )
+    data = interval.loc[valid].copy().set_index("MD", drop=False).sort_index()
+    if data.index.has_duplicates:
+        raise ValueError("有效数据中存在重复 MD。")
+
+    # 端点必须精确命中有效数据，不能用附近采样点冒充实际鞋深。
+    missing = [
+        f"{name} MD={depth:.2f} m"
+        for name, depth in (("一开鞋深", first_casing_shoe_MD), ("设计终深", TD_MD))
+        if depth not in data.index
+    ]
+    if missing:
+        raise ValueError("以下端点没有完整有效压力数据："
+                         + "、".join(missing) + "。不插值、不自动移动深度。")
+
+    data["RHO_M"] = np.maximum(data["RHO_P"] + delta_rho, data["RHO_C"])
+    data["RHO_FF"] = data["RHO_F"] - S_f
+    if not np.isfinite(data[["RHO_M", "RHO_FF"]].to_numpy()).all():
+        raise ValueError("计算得到的压力曲线存在非有限数值。")
+
+    # 统计仅用于数据质量提示，不作为固定采样间隔限制。
+    data.attrs["excluded_pressure_rows"] = int((~valid).sum())
+    data.attrs["valid_rows"] = len(data)
+    data.attrs["max_MD_gap"] = (
+        float(np.diff(data.index.to_numpy(dtype=float)).max())
+        if len(data) > 1 else 0.0
+    )
+    return data
+
+
+# ============================================================
+# 第五部分：合并数据库必封点和人工必封点
+# ============================================================
+def merge_seal_points(db_seal_points_MD,
+                      manual_mandatory_seal_points_MD,
+                      first_casing_shoe_MD, TD_MD):
+    # 使用实际 MD(m) 合并、去重并排序，不使用风险等级推断必封点。
+    all_seals = sorted({
+        validate_MD(MD, "必封点 MD")
+        for MD in list(db_seal_points_MD)
+        + list(manual_mandatory_seal_points_MD)
+    })
+    first_casing_shoe_MD = validate_MD(first_casing_shoe_MD)
+    TD_MD = validate_MD(TD_MD)
+    active_seals = [MD for MD in all_seals if first_casing_shoe_MD < MD <= TD_MD]
+    seals_before_first = [MD for MD in all_seals if MD <= first_casing_shoe_MD]
+    return active_seals, seals_before_first
+
+
+# ============================================================
+# 第六部分：累计最大钻井液密度曲线及离散求交
+# ============================================================
+def first_intersection(cumulative_RHO_M, allowed_RHO_M):
+    """
+    首次达到允许密度：取相等点。
+    直接跨过允许密度：取前一有效采样点。
+    没有交点：取本次搜索范围终点。
+    起点即超限：返回起点，主流程报告无法继续选深。
+    """
+    values = cumulative_RHO_M.to_numpy()
+    indices = cumulative_RHO_M.index.to_numpy()  # 实际 MD(m)，不是整数深度编号
+    hits = np.flatnonzero(values >= allowed_RHO_M)
+    if len(hits) == 0:
+        return float(indices[-1])
+    i = int(hits[0])  # 数组中的相对位置，仅用于查找对应 MD
+    if values[i] == allowed_RHO_M:
+        return float(indices[i])
+    return float(indices[max(0, i - 1)])
+
+
+# ============================================================
+# 第七部分：正常作业防压裂，计算初选深度 D(i+1)1
+# ============================================================
+def normal_fracture(well_data, current_shoe_MD, TD_MD, S_g):
+    # 当前套管鞋处允许最大钻井液密度。
+    RHO_M_allow1 = well_data.at[current_shoe_MD, "RHO_FF"] - S_g
+
+    # 每开重新从当前实际套管鞋开始建立累计最大密度曲线。
+    cumulative_RHO_M = well_data.loc[current_shoe_MD:TD_MD, "RHO_M"].cummax()
+    D21_MD = first_intersection(cumulative_RHO_M, RHO_M_allow1)
+
+    return D21_MD, RHO_M_allow1, cumulative_RHO_M
+
+
+# ============================================================
+# 第八部分：压差卡钻校核，计算复选深度 D(i+1)2
+# ============================================================
+def differential_max(interval_data, RHO_M_max):
+    # 整个井段采用同一个最大钻井液密度；液柱压力计算使用 TVD。
+    delta_p = 0.00981 * (RHO_M_max - interval_data["RHO_P"]) * interval_data["TVD"]
+    Dn_MD = float(delta_p.idxmax())  # 最大值重复时取最浅 MD
+    return float(delta_p.loc[Dn_MD]), Dn_MD
+
+
+def differential_sticking(well_data, current_shoe_MD, D21_MD,
+                          cumulative_RHO_M, delta_p_lim):
+    interval_data = well_data.loc[current_shoe_MD:D21_MD]
+    RHO_M_max21 = float(cumulative_RHO_M.loc[D21_MD])
+
+    delta_p_max, Dn_MD = differential_max(interval_data, RHO_M_max21)
+    if delta_p_max <= delta_p_lim:
+        return D21_MD, None, delta_p_max, Dn_MD
+
+    # 超过临界压差，反算允许最大钻井液密度。
+    RHO_Pn = well_data.at[Dn_MD, "RHO_P"]
+    Dn_TVD = well_data.at[Dn_MD, "TVD"]
+    RHO_M_allow2 = RHO_Pn + delta_p_lim / (0.00981 * Dn_TVD)
+
+    # 复选范围不得深于初选深度。
+    D22_MD = first_intersection(
+        cumulative_RHO_M.loc[current_shoe_MD:D21_MD], RHO_M_allow2
+    )
+    return D22_MD, float(RHO_M_allow2), delta_p_max, Dn_MD
+
+
+# ============================================================
+# 第九部分：溢流关井防压裂，计算 D(i+1)3
+# ============================================================
+def kick_check(interval_data, RHO_M_max, S_k):
+    # 最大孔隙压力当量密度对应的最浅 MD。
+    Dm_MD = float(interval_data["RHO_P"].idxmax())
+    Dm_TVD = interval_data.at[Dm_MD, "TVD"]
+
+    # 公式：RHO_BAX = RHO_M_max + Dm_TVD / Dx_TVD * S_k
+    RHO_BAX = RHO_M_max + Dm_TVD / interval_data["TVD"] * S_k
+
+    # 从上向下查找首次不满足关井防压裂条件的位置。
+    failure = RHO_BAX > interval_data["RHO_FF"]
+    failure_indices = interval_data.index[failure]
+    first_failure_MD = float(failure_indices[0]) if len(failure_indices) else None
+    return Dm_MD, first_failure_MD
+
+
+def kick_fracture(well_data, current_shoe_MD, D22_MD, cumulative_RHO_M, S_k):
+    interval_data = well_data.loc[current_shoe_MD:D22_MD]
+    RHO_M_max22 = float(cumulative_RHO_M.loc[D22_MD])
+    Dm_MD, first_failure_MD = kick_check(interval_data, RHO_M_max22, S_k)
+
+    # 按原设计方法，直接取首次不满足点，不取前一安全点。
+    D23_MD = D22_MD if first_failure_MD is None else first_failure_MD
+    return D23_MD, Dm_MD, first_failure_MD
+
+
+# ============================================================
+# 第十部分：必封点决策及人工合并封隔
+# ============================================================
+def ask_merge(current_shoe_MD, candidate_MD, seal_MD):
+    """交互参数均为实际 MD，单位 m。"""
+    print("\n触发人工合并封隔选择：")
+    print(f"当前实际鞋深：{current_shoe_MD:.2f} m")
+    print(f"三压力候选深度：{candidate_MD:.2f} m")
+    print(f"最近必封点：{seal_MD:.2f} m")
+    print(f"候选点与必封点间距："
+          f"{MD_distance(seal_MD, candidate_MD):.2f} m")
+    print("注意：向下合并超出原三压力候选深度，不代表压力安全。")
+
+    while True:
+        answer = input("是否向下合并至必封点？[y/n]：").strip().lower()
+        if answer in ("y", "yes", "是"):
+            return True
+        if answer in ("n", "no", "否"):
+            return False
+        print("请输入 y（合并）或 n（不合并）。")
+
+
+def select_shoe(current_shoe_MD, D23_MD, seal_MD, min_casing_shoe_spacing_MD, merge_decider):
+    # 下方无必封点。
+    if seal_MD is None:
+        return D23_MD, "下方无未落实必封点"
+
+    # 必封点浅于候选点或与候选点重合。
+    if seal_MD <= D23_MD:
+        return seal_MD, "必封点位于候选之前或重合"
+
+    # 必封点深于候选点，距离 <= 最小套管鞋间距，包含恰好 200 m。
+    if MD_distance(seal_MD, D23_MD) <= Decimal(str(min_casing_shoe_spacing_MD)):
+        merge = merge_decider(
+            current_shoe_MD, D23_MD, seal_MD
+        )
+        if merge is True:
+            return seal_MD, "人工选择向下合并封隔"
+        if merge is False:
+            return D23_MD, "人工选择不合并封隔"
+        raise ValueError("人工合并选择必须明确返回 True 或 False。")
+
+    # 必封点深于候选点，且距离大于合并阈值。
+    return D23_MD, "必封点距离大于合并阈值"
+
+
+# ============================================================
+# 第十一部分：实际选定井段的三项压力复核（仅诊断）
+# ============================================================
+def check_actual_interval(well_data, current_shoe_MD, selected_MD,
+                          S_g, S_k, delta_p_lim):
+    """
+    重新使用实际井段的最大钻井液密度计算压力条件。
+    不改变原始 D21/D22/D23，也不覆盖人工选深结果。
+    """
+    interval_data = well_data.loc[current_shoe_MD:selected_MD]
+    RHO_M_max = float(interval_data["RHO_M"].max())
+    delta_p_max, Dn_MD = differential_max(interval_data, RHO_M_max)
+    Dm_MD, first_failure_MD = kick_check(interval_data, RHO_M_max, S_k)
+
+    return {
+        "RHO_M_max": RHO_M_max,
+        "normal_ok": bool(RHO_M_max + S_g <=
+                          well_data.at[current_shoe_MD, "RHO_FF"]),
+        "differential_ok": bool(delta_p_max <= delta_p_lim),
+        "kick_ok": first_failure_MD is None,
+        "delta_p_max": delta_p_max,
+        "Dn_MD": Dn_MD,
+        "Dm_MD": Dm_MD,
+        "kick_failure_MD": (None if first_failure_MD is None
+                            else first_failure_MD)
+    }
+
+
+# ============================================================
+# 第十二部分：自上而下逐层递推，计算开次及实际套管鞋深度
+# ============================================================
+def design_well(well_data, active_seals, first_casing_shoe_MD, TD_MD,
+                S_g, S_k, delta_p_lim, min_casing_shoe_spacing_MD,
+                merge_decider=ask_merge):
+    current_shoe_MD = validate_MD(first_casing_shoe_MD, "first_casing_shoe_MD")
+    TD_MD = validate_MD(TD_MD, "TD_MD")
+    min_casing_shoe_spacing_MD = validate_MD(
+        min_casing_shoe_spacing_MD, "min_casing_shoe_spacing_MD"
+    )
+
+    for name, depth in (("一开鞋深", current_shoe_MD), ("设计终深", TD_MD)):
+        if depth not in well_data.index:
+            raise ValueError(f"{name} MD={depth:.2f} m 没有完整有效压力数据。")
+
+    # 一开由人工给定，不进行自动选深。
+    design_results = [{
+        "section_no": 1,
+        "casing_shoe_MD": current_shoe_MD,
+        "casing_shoe_TVD": float(well_data.at[current_shoe_MD, "TVD"]),
+        "spacing_MD": None
+    }]
+    calculation_records = []
+    seal_cursor = 0
+    message = ""
+
+    while current_shoe_MD < TD_MD:
+        section_no = len(design_results) + 1
+
+        # 1. 正常作业防压裂初选。
+        D21_MD, RHO_M_allow1, cumulative_RHO_M = normal_fracture(
+            well_data, current_shoe_MD, TD_MD, S_g
+        )
+        # 2. 压差卡钻校核及复选。
+        D22_MD, RHO_M_allow2, delta_p_max, Dn_MD = differential_sticking(
+            well_data, current_shoe_MD, D21_MD, cumulative_RHO_M, delta_p_lim
+        )
+        # 3. 溢流关井防压裂校核。
+        D23_MD, Dm_MD, first_failure_MD = kick_fracture(
+            well_data, current_shoe_MD, D22_MD, cumulative_RHO_M, S_k
+        )
+
+        # D21/D22/D23 为通用阶段变量：三开时分别代表 D31/D32/D33。
+        # 记录以实际 MD、TVD 表示；不覆盖三压力候选结果。
+        record = {
+            "section_no": section_no,
+            "current_shoe_MD": current_shoe_MD,
+            "D_normal_MD": D21_MD,
+            "D_normal_TVD": float(well_data.at[D21_MD, "TVD"]),
+            "D_sticking_MD": D22_MD,
+            "D_sticking_TVD": float(well_data.at[D22_MD, "TVD"]),
+            "D_kick_MD": D23_MD,
+            "D_kick_TVD": float(well_data.at[D23_MD, "TVD"]),
+            "RHO_M_allow1": RHO_M_allow1,
+            "RHO_M_max_initial": float(cumulative_RHO_M.loc[D21_MD]),
+            "RHO_M_allow2": RHO_M_allow2,
+            "RHO_M_max_reselected": float(cumulative_RHO_M.loc[D22_MD]),
+            "delta_p_max": delta_p_max,
+            "Dn_MD": Dn_MD,
+            "Dn_TVD": float(well_data.at[Dn_MD, "TVD"]),
+            "Dm_MD": Dm_MD,
+            "Dm_TVD": float(well_data.at[Dm_MD, "TVD"]),
+            "kick_failure_MD": (None if first_failure_MD is None
+                                else first_failure_MD),
+            "seal_MD": None,
+            "selected_MD": None,
+            "confirmed": False,
+            "decision": "",
+            "warnings": [],
+            "actual_check": None
+        }
+        calculation_records.append(record)
+        del cumulative_RHO_M
+
+        # 无法形成向下的候选深度，停止自动设计，不强行进尺。
+        if D23_MD <= current_shoe_MD:
+            message = f"第 {section_no} 开三压力候选未深于当前鞋深，需人工复核。"
+            break
+
+        # 4. 查找当前实际套管鞋以下最近的未落实必封点。
+        while seal_cursor < len(active_seals) and active_seals[seal_cursor] <= current_shoe_MD:
+            seal_cursor += 1
+        seal_MD = active_seals[seal_cursor] if seal_cursor < len(active_seals) else None
+        if seal_MD is not None:
+            record["seal_MD"] = seal_MD
+
+        # 5. 必封点与三压力候选深度决策。
+        try:
+            selected_MD, decision = select_shoe(
+                current_shoe_MD, D23_MD, seal_MD, min_casing_shoe_spacing_MD, merge_decider
+            )
+        except (EOFError, KeyboardInterrupt):
+            message = "人工合并封隔选择未完成，设计停止。"
+            break
+        except ValueError as exc:
+            message = str(exc)
+            break
+
+        record["selected_MD"] = selected_MD
+        record["decision"] = decision
+        if selected_MD > D23_MD:
+            record["warnings"].append("人工向下合并超过三压力候选深度，需工程复核。")
+
+        # 必封点可能不在有效压力采样点上，不能用邻近点或插值替代。
+        if selected_MD not in well_data.index:
+            record["warnings"].append(
+                f"拟定鞋深 MD={selected_MD:.2f} m 缺少完整有效压力数据；"
+                "保留该必封点，不插值、不自动移动。"
+            )
+            message = f"第 {section_no} 开必封点无法直接进行压力校核，设计停止。"
+            break
+
+        # 6. 检查相邻实际套管鞋 MD 间距（包含最后一开）。
+        actual_spacing_MD = MD_distance(selected_MD, current_shoe_MD)
+        if actual_spacing_MD < Decimal(str(min_casing_shoe_spacing_MD)):
+            record["warnings"].append(
+                f"实际鞋深间距 {float(actual_spacing_MD):.2f} m "
+                f"小于 {min_casing_shoe_spacing_MD:.2f} m。"
+            )
+            message = f"第 {section_no} 开最小间距冲突，拟定鞋深未确认，设计停止。"
+            break
+
+        # 7. 对实际选定井段进行附加压力诊断。
+        actual_check = check_actual_interval(
+            well_data, current_shoe_MD, selected_MD, S_g, S_k, delta_p_lim
+        )
+        record["actual_check"] = actual_check
+        failed = [name for key, name in (
+            ("normal_ok", "正常作业防压裂"),
+            ("differential_ok", "压差卡钻"),
+            ("kick_ok", "溢流关井防压裂")
+        ) if not actual_check[key]]
+        if failed:
+            record["warnings"].append(
+                "实际井段压力复核未通过：" + "、".join(failed)
+                + "；不得直接作为安全施工依据。"
+            )
+
+        # 8. 确认几何选深，记录本开次实际套管鞋 MD 和 TVD。
+        record["confirmed"] = True
+        design_results.append({
+            "section_no": section_no,
+            "casing_shoe_MD": selected_MD,
+            "casing_shoe_TVD": float(well_data.at[selected_MD, "TVD"]),
+            "spacing_MD": float(actual_spacing_MD)
+        })
+
+        # 9. 下一开必须从最终实际鞋深开始，不能从 D23 开始。
+        current_shoe_MD = selected_MD
+
+    complete = current_shoe_MD == TD_MD
+    if complete:
+        message = "已递推至 TD_MD，最后一层套管鞋为设计完钻测深。"
+
+    # 不使用 DesignResult 类，直接返回结果表、计算记录和状态。
+    return pd.DataFrame(design_results), calculation_records, complete, message
+
+
+# ============================================================
+# 第十三部分：输出井身结构设计结果及每开详细计算过程
+# ============================================================
+def print_results(db_path, well_id, result_df, calculation_records,
+                  complete, message, seals_before_first):
+    def depth_text(MD):
+        return "无" if MD is None else f"{MD:.2f} m"
+
+    print("\n" + "=" * 72)
+    print(f"本井数据库：{Path(db_path).name} | 井号：{well_id} | 自上而下井身结构设计")
+    print("=" * 72)
+    print(result_df.rename(columns={
+        "section_no": "开次",
+        "casing_shoe_MD": "套管鞋 MD(m)",
+        "casing_shoe_TVD": "套管鞋 TVD(m)",
+        "spacing_MD": "相邻鞋 MD 间距(m)"
+    }).to_string(index=False, float_format=lambda x: f"{x:.2f}", na_rep="—"))
+
+    print("\n一开鞋深由人工确定，未进行自动压力选深。")
+    if seals_before_first:
+        print("一开鞋深及以上的必封点不参与后续递推："
+              + "、".join(depth_text(MD) for MD in seals_before_first))
+
+    for record in calculation_records:
+        n = record["section_no"]
+        print(f"\n第 {n} 开详细计算记录")
+        print(f"  起点 MD：{depth_text(record['current_shoe_MD'])}")
+        print(f"  D{n}1 正常作业防压裂：MD={depth_text(record['D_normal_MD'])}；"
+              f"TVD={depth_text(record['D_normal_TVD'])}")
+        print(f"  允许最大钻井液密度：{record['RHO_M_allow1']:.6f} g/cm³")
+        print(f"  初选井段最大钻井液密度：{record['RHO_M_max_initial']:.6f} g/cm³")
+        print(f"  D{n}2 压差卡钻复选：MD={depth_text(record['D_sticking_MD'])}；"
+              f"TVD={depth_text(record['D_sticking_TVD'])}")
+        print(f"  初选井段最大压差：{record['delta_p_max']:.6f} MPa")
+        print(f"  最大压差控制点 MD：{depth_text(record['Dn_MD'])}；"
+              f"TVD：{depth_text(record['Dn_TVD'])}")
+        if record["RHO_M_allow2"] is not None:
+            print(f"  压差反算允许密度：{record['RHO_M_allow2']:.6f} g/cm³")
+        print(f"  复选井段最大钻井液密度：{record['RHO_M_max_reselected']:.6f} g/cm³")
+        print(f"  最大孔隙压力控制点 MD：{depth_text(record['Dm_MD'])}；"
+              f"TVD：{depth_text(record['Dm_TVD'])}")
+        print(f"  首次关井防压裂不满足点：{depth_text(record['kick_failure_MD'])}")
+        print(f"  D{n}3 三压力候选：MD={depth_text(record['D_kick_MD'])}；"
+              f"TVD={depth_text(record['D_kick_TVD'])}")
+        print(f"  最近必封点：{depth_text(record['seal_MD'])}")
+        print(f"  决策：{record['decision'] or '未进入必封点决策'}")
+        label = "实际鞋深" if record["confirmed"] else "未确认拟定鞋深"
+        print(f"  {label}：{depth_text(record['selected_MD'])}")
+
+        check = record["actual_check"]
+        if check is not None:
+            print(f"  实际井段最大钻井液密度：{check['RHO_M_max']:.6f} g/cm³")
+            print(f"  实际井段最大压差：{check['delta_p_max']:.6f} MPa")
+            print("  实际井段三项压力复核：")
+            for key, name in (
+                ("normal_ok", "正常作业防压裂"),
+                ("differential_ok", "压差卡钻"),
+                ("kick_ok", "溢流关井防压裂")
+            ):
+                print(f"    {name}：{'通过' if check[key] else '未通过'}")
+            if check["kick_failure_MD"] is not None:
+                print("  实际井段首次关井防压裂不满足点："
+                      + depth_text(check["kick_failure_MD"]))
+
+        for warning in record["warnings"]:
+            print(f"  警告：{warning}")
+
+    # 在所有详细计算记录之后，再集中输出最终井身结构设计结果。
+    print("\n" + "=" * 72)
+    print("最终井身结构设计结果" if complete else "阶段性井身结构设计结果（未完成）")
+    print("=" * 72)
+
+    summary = result_df.copy()
+    pressure_status = {}
+    for record in calculation_records:
+        if not record["confirmed"]:
+            continue
+        check = record["actual_check"]
+        if check is None:
+            status = "未校核"
+        elif all(check[key] for key in (
+                "normal_ok", "differential_ok", "kick_ok")):
+            status = "通过"
+        else:
+            status = "未通过"
+        pressure_status[record["section_no"]] = status
+
+    summary["pressure_status"] = summary["section_no"].map(
+        pressure_status
+    ).fillna("未自动校核")
+
+    print(summary.rename(columns={
+        "section_no": "开次",
+        "casing_shoe_MD": "套管鞋MD(m)",
+        "casing_shoe_TVD": "套管鞋TVD(m)",
+        "spacing_MD": "相邻鞋MD间距(m)",
+        "pressure_status": "三项压力复核"
+    }).to_string(index=False, float_format=lambda x: f"{x:.2f}", na_rep="—"))
+
+    print(f"已确认套管鞋测深（MD）："
+          + " → ".join(f"{MD:.2f} m" for MD in result_df["casing_shoe_MD"]))
+    if not result_df.empty:
+        print(f"当前已确认最深鞋深 MD：{result_df.iloc[-1]['casing_shoe_MD']:.2f} m")
+        print(f"当前已确认最深鞋深 TVD：{result_df.iloc[-1]['casing_shoe_TVD']:.2f} m")
+    if complete:
+        print(f"最终设计开次：{len(result_df)} 开")
+    else:
+        print("尚未达到设计终深，以上仅为已确认的阶段性选深结果。")
+
+    print("-" * 72)
+    print("几何选深状态：" + ("已达终深" if complete else "未完成"))
+    print(f"已确认开次：{len(result_df)}")
+    print(message)
+    if any(r["actual_check"] is not None and not all(
+        r["actual_check"][k] for k in ("normal_ok", "differential_ok", "kick_ok")
+    ) for r in calculation_records):
+        print("注意：存在压力复核未通过井段，不能视为工程安全通过。")
+    print("一开未自动校核；最终方案须由工程人员复核。")
+    print("=" * 72)
+
+
+
+# ============================================================
+# 第十四部分：将开次写回本井数据库
+# ============================================================
+def write_design_results(well_id, result_df, TD_MD, calculation_records,
+                         complete, db_path=None, allow_unpassed=False):
+    """仅更新实际套管鞋 MD 行的 section_no；同井旧开次整体替换。
+
+    不写入未完成的设计；默认拒绝压力复核未通过的方案。
+    一开仍由人工确定，未自动校核。所有更新在同一事务中进行。
+    """
+    if not complete:
+        raise ValueError("设计未达到终深，不写回数据库，保留原开次。")
+
+    if not isinstance(well_id, str) or not well_id.strip() or "\\x00" in well_id:
+        raise ValueError("本井井号不能为空或包含空字符。")
+    well_id = well_id.strip()
+    TD_MD = validate_MD(TD_MD, "TD_MD")
+    required = ["section_no", "casing_shoe_MD"]
+    if result_df.empty or any(c not in result_df.columns for c in required):
+        raise ValueError("设计结果为空或缺少开次、套管鞋 MD。")
+
+    updates = []
+    for expected_no, (section, depth) in enumerate(
+            result_df[required].itertuples(index=False, name=None), start=1):
+        if isinstance(section, (bool, np.bool_)):
+            raise ValueError("开次编号无效。")
+        if finite_number(section, "section_no", positive=True) != expected_no:
+            raise ValueError("开次必须从 1 开始连续递增。")
+        MD = validate_MD(depth, "套管鞋 MD")
+        if MD <= 0 or (updates and MD <= updates[-1][1]):
+            raise ValueError("套管鞋 MD 必须为严格递增的正数。")
+        updates.append((expected_no, MD))
+
+    if updates[-1][1] != TD_MD:
+        raise ValueError("最后一开套管鞋 MD 不等于设计终深，不写回数据库。")
+
+    # 后续各开必须具有相应的已确认压力复核记录。
+    checks = {}
+    for record in calculation_records:
+        if record.get("confirmed"):
+            section = record["section_no"]
+            if section in checks:
+                raise ValueError(f"第 {section} 开存在重复的压力复核记录。")
+            checks[section] = record
+    unpassed = []
+    for section, MD in updates[1:]:
+        record = checks.get(section)
+        if (record is None or record.get("selected_MD") != MD
+                or record.get("actual_check") is None):
+            raise ValueError(f"第 {section} 开缺少对应的实际井段压力复核记录。")
+        if not all(record["actual_check"].get(key, False) for key in (
+                "normal_ok", "differential_ok", "kick_ok")):
+            unpassed.append(section)
+    if unpassed and not allow_unpassed:
+        raise ValueError("以下开次压力复核未通过，不写回数据库："
+                         + "、".join(map(str, unpassed))
+                         + "；原开次保留。")
+    if unpassed:
+        print("警告：正在保存压力复核未通过的待复核几何方案；不可作为施工依据。")
+
+    db_path = get_current_db_path() if db_path is None else Path(db_path).resolve()
+    if not db_path.is_file():
+        raise FileNotFoundError(f"本井数据库不存在：{db_path}")
+    table = '"' + well_id.replace('"', '""') + '"'
+
+    # mode=rw 禁止在路径错误时新建空数据库。
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw",
+                                 uri=True, timeout=30)) as conn:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (well_id,)
+            ).fetchone()
+            if exists is None:
+                raise ValueError(f"本井数据库中不存在井表：{well_id}")
+            columns = {row[1].casefold() for row in
+                       conn.execute(f"PRAGMA table_info({table})")}
+            missing = [c for c in PRESSURE_COLUMNS + ["section_no"]
+                       if c.casefold() not in columns]
+            if missing:
+                raise ValueError("本井井表缺少字段：" + "、".join(missing))
+
+            # 清除旧标记前，确认所有目标深度都精确存在且压力数据仍有效。
+            for section, MD in updates:
+                rows = conn.execute(
+                    f"SELECT TVD, RHO_P, RHO_C, RHO_F FROM {table} WHERE MD = ?",
+                    (MD,)
+                ).fetchall()
+                if len(rows) != 1:
+                    raise ValueError(f"第 {section} 开 MD={MD} m 不存在或不唯一。")
+                for field, value in zip(PRESSURE_COLUMNS[1:], rows[0]):
+                    finite_number(value, f"MD={MD} m 的 {field}", positive=True)
+
+            # 完整新方案替换指定井表中的全部旧开次标记。
+            # 即使重新设计后终深变浅，也不保留原终深以下的旧标记。
+            conn.execute(f"UPDATE {table} SET section_no = NULL "
+                         "WHERE section_no IS NOT NULL")
+            for section, MD in updates:
+                cursor = conn.execute(
+                    f"UPDATE {table} SET section_no = ? WHERE MD = ?",
+                    (section, MD)
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError(f"第 {section} 开写入失败，回滚全部更新。")
+
+            # 提交前核对实际写入结果，确保没有遗漏或多余标记。
+            stored = conn.execute(
+                f"SELECT section_no, MD FROM {table} "
+                "WHERE section_no IS NOT NULL ORDER BY MD"
+            ).fetchall()
+            if stored != updates:
+                raise ValueError("数据库开次核对失败，回滚全部更新。")
+
+    return len(updates)
+
+
+# ============================================================
+# 第十五部分：主程序入口，读取设计参数及本井数据库
+# ============================================================
+def main():
+    try:
+        # 1. 读取原设计参数文件。
+        import design_parameters as dp
+
+        first_casing_shoe_MD = dp.first_casing_shoe_MD
+        TD_MD = dp.TD_MD
+        S_g = finite_number(dp.S_g, "S_g")
+        S_f = finite_number(dp.S_f, "S_f")
+        S_k = finite_number(dp.S_k, "S_k")
+        delta_p_lim = finite_number(dp.delta_p_lim, "delta_p_lim", positive=True)
+        delta_rho = finite_number(dp.delta_rho, "delta_rho")
+        manual_mandatory_seal_points_MD = dp.manual_mandatory_seal_points_MD
+        min_casing_shoe_spacing_MD = dp.min_casing_shoe_spacing_MD
+
+        # 3. 校验深度参数及本井压力数据，建立设计曲线。
+        first_casing_shoe_MD, TD_MD, min_casing_shoe_spacing_MD = validate_depth_parameters(
+            first_casing_shoe_MD, TD_MD, min_casing_shoe_spacing_MD,
+            manual_mandatory_seal_points_MD
+        )
+        # 2. 从本井数据库读取压力数据及独立的必封点列表。
+        db_path = (get_current_db_path() if CURRENT_DB_PATH is None
+                   else Path(CURRENT_DB_PATH).resolve())
+        raw_data, db_seal_points_MD = read_well_data(WELL_ID, db_path, TD_MD)
+
+        # 3. 筛选有效采样点，计算设计压力曲线。
+        well_data = prepare_well_data(
+            raw_data, first_casing_shoe_MD, TD_MD, delta_rho, S_f
+        )
+        print(f"有效压力采样点：{well_data.attrs['valid_rows']} 个")
+        print(f"井段内已读取但被排除的无效压力行："
+              f"{well_data.attrs['excluded_pressure_rows']} 行（不含SQL已跳过的全空压力行）")
+        print(f"最大有效 MD 间距：{well_data.attrs['max_MD_gap']:.2f} m")
+        print("仅对实际有效采样点计算，不插值；缺失井段的压力条件无法据此验证。")
+
+        # 4. 合并必封点。
+        active_seals, seals_before_first = merge_seal_points(
+            db_seal_points_MD, manual_mandatory_seal_points_MD,
+            first_casing_shoe_MD, TD_MD
+        )
+
+        missing_seals = [MD for MD in active_seals if MD not in well_data.index]
+        if missing_seals:
+            print("警告：以下必封点没有完整有效压力数据，仍保留原始标记："
+                  + "、".join(f"{MD:.2f} m" for MD in missing_seals))
+            print("当这些必封点被选为鞋深时停止设计，不进行插值或自动吸附。")
+
+        # 5. 逐层递推井身结构设计。
+        result_df, calculation_records, complete, message = design_well(
+            well_data, active_seals, first_casing_shoe_MD, TD_MD,
+            S_g, S_k, delta_p_lim, min_casing_shoe_spacing_MD
+        )
+
+        # 6. 输出开次、实际下入深度及详细计算记录。
+        print_results(db_path, WELL_ID, result_df, calculation_records,
+                      complete, message, seals_before_first)
+        # 7. 完整设计完成后，将各实际套管鞋 MD 对应的开次写回本井。
+        if WRITE_RESULTS_TO_DB:
+            if not complete:
+                print("设计未完成，不写回数据库；原开次标记保持不变。")
+            else:
+                try:
+                    count = write_design_results(
+                        WELL_ID, result_df, TD_MD, calculation_records,
+                        complete, db_path, allow_unpassed=ALLOW_UNPASSED_WRITEBACK
+                    )
+                except (ValueError, sqlite3.Error, OSError) as exc:
+                    print(f"设计结果未写回：{exc}")
+                    return 2
+                print(f"数据库写回成功：{WELL_ID} 共更新 {count} 个套管鞋开次标记。")
+                print("仅更新 section_no，其他字段保持不变；一开仍需人工复核。")
+        else:
+            print("已关闭数据库写回功能，仅输出计算结果。")
+
+        return 0 if complete else 2
+
+    except (ValueError, AttributeError, ImportError, OSError,
+            sqlite3.Error, pd.errors.DatabaseError, EOFError, KeyboardInterrupt) as exc:
+        print(f"\n设计未完成：{exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
