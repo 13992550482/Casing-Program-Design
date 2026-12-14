@@ -1,0 +1,670 @@
+"""
+人工井身结构逐开三压力校核及修正。
+与 design_parameters.py 放在同一目录，设置 WELL_ID 和人工鞋深列表后运行：
+    python manual_casing_design_check.py
+
+人工一开直接采用；二开及以后逐开校核。
+人工鞋深通过三项压力校核则保留，否则向浅部搜索合理鞋深。
+下一开从上一开最终采用的鞋深开始计算。
+不考虑必封点、最小套管鞋间距，不自动增加开次。
+本井 SQLite 数据库只读；合理性仅指满足已采样数据上的三项压力条件。
+"""
+
+# ============================================================
+# 第一部分：导入模块、指定本井井号及人工井身结构输入
+# ============================================================
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from decimal import Decimal, InvalidOperation
+
+import numpy as np
+import pandas as pd
+
+# 本井井号（SQLite 表名），改为实际井号。
+WELL_ID = "A01"
+
+# ------------------------------------------------------------
+# 人工井身结构设计输入区（MD，单位 m）
+# 以下为示例深度，请按实际设计修改；最后一个深度须等于 dp.TD_MD。
+# ------------------------------------------------------------
+manual_casing_shoe_MDs = [
+    500,       # 一开
+    2000,      # 二开
+    3500,      # 三开
+    4500,      # 四开
+    5170       # 五开
+]
+
+
+# ============================================================
+# 第二部分：读取本井 SQLite 数据库
+# ============================================================
+REQUIRED_COLUMNS = ["MD", "TVD", "RHO_P", "RHO_C", "RHO_F"]
+
+
+def get_current_db_path():
+    """优先使用统一连接模块，也兼容原本井建库模块。
+
+    运行环境须能导入 connection 或 current_well_database。
+    若数据库目录未加入搜索路径，请在 PyCharm 将其设置为 Sources Root。
+    """
+    try:
+        from connection import CURRENT_WELL_DB_PATH
+    except ImportError:
+        from current_well_database import DB_PATH as CURRENT_WELL_DB_PATH
+
+    return Path(CURRENT_WELL_DB_PATH).resolve()
+
+
+def read_well_data(well_id, db_path=None, TD_MD=None):
+    """按井号从本井数据库只读查询，不修改任何字段。"""
+    if not isinstance(well_id, str) or not well_id.strip() or "\x00" in well_id:
+        raise ValueError("本井井号不能为空或包含空字符。")
+    well_id = well_id.strip()
+    db_path = get_current_db_path() if db_path is None else Path(db_path).resolve()
+    if not db_path.is_file():
+        raise FileNotFoundError(f"本井数据库不存在：{db_path}")
+
+    table = '"' + well_id.replace('"', '""') + '"'
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro",
+                                 uri=True, timeout=30)) as conn:
+        conn.execute("BEGIN")
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (well_id,),
+        ).fetchone()
+        if not exists:
+            raise ValueError(f"本井数据库中不存在井表：{well_id}")
+
+        columns = {row[1].casefold() for row in
+                   conn.execute(f"PRAGMA table_info({table})")}
+        missing = [c for c in REQUIRED_COLUMNS if c.casefold() not in columns]
+        if missing:
+            raise ValueError("本井井表缺少字段：" + "、".join(missing))
+
+        # 跳过三个压力字段均为空的网格行。
+        # 部分缺失的压力行仍读取，以便统计被排除的采样点。
+        sql = (
+            f"SELECT MD, TVD, RHO_P, RHO_C, RHO_F FROM {table} "
+            "WHERE (RHO_P IS NOT NULL OR RHO_C IS NOT NULL "
+            "OR RHO_F IS NOT NULL)"
+        )
+        params = ()
+        if TD_MD is not None:
+            # 仅读取至设计终深。
+            sql += " AND MD <= ?"
+            params = (TD_MD,)
+        sql += " ORDER BY MD"
+        data = pd.read_sql_query(sql, conn, params=params)
+
+    if data.empty:
+        raise ValueError(f"本井 {well_id} 没有可读取的三压力数据。")
+    return data
+
+
+# ============================================================
+# 第三部分：设计参数校验
+# ============================================================
+def validate_MD(MD, name="MD"):
+    """校验实际 MD，不要求固定采样间隔。"""
+    try:
+        if isinstance(MD, (bool, np.bool_)):
+            raise ValueError
+        value = Decimal(str(MD))
+        if not value.is_finite() or value < 0:
+            raise ValueError
+        result = float(value)
+        if not np.isfinite(result) or Decimal(str(result)) != value:
+            raise ValueError
+        return result
+    except (InvalidOperation, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name}={MD!r} 必须为有限非负测深。") from exc
+
+
+def MD_distance(deeper_MD, shallower_MD):
+    """用实际 MD 计算精确间距，单位 m。"""
+    return Decimal(str(deeper_MD)) - Decimal(str(shallower_MD))
+
+
+def finite_number(value, name, positive=False):
+    """校验设计参数，返回普通浮点数。"""
+    try:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError
+
+        result = float(value)
+        if (
+            not np.isfinite(result)
+            or result < 0
+            or (positive and result == 0)
+        ):
+            raise ValueError
+
+        return result
+
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name}={value!r} 不是有效数值。") from exc
+
+
+def validate_depth_parameters(manual_casing_shoe_MDs, TD_MD):
+    """校验人工井身结构及设计终深。"""
+    if not isinstance(manual_casing_shoe_MDs, (list, tuple)):
+        raise ValueError("人工套管鞋深度必须为列表或元组。")
+
+    if not manual_casing_shoe_MDs:
+        raise ValueError("人工套管鞋深度列表不能为空。")
+
+    shoes = [
+        validate_MD(MD, f"第 {i} 开人工鞋深")
+        for i, MD in enumerate(manual_casing_shoe_MDs, start=1)
+    ]
+
+    TD_MD = validate_MD(TD_MD, "TD_MD")
+
+    if shoes[0] <= 0:
+        raise ValueError("一开套管鞋深度必须大于 0。")
+
+    if any(b <= a for a, b in zip(shoes, shoes[1:])):
+        raise ValueError("人工各开次套管鞋 MD 必须严格递增。")
+
+    if shoes[-1] != TD_MD:
+        raise ValueError("人工最后一开套管鞋 MD 必须等于设计终深 TD_MD。")
+
+    return shoes, TD_MD
+
+
+# ============================================================
+# 第四部分：校验本井数据，建立设计压力曲线
+# ============================================================
+def prepare_well_data(well_data, first_casing_shoe_MD,
+                      TD_MD, delta_rho, S_f):
+    """仅保留校核区间内五个必要字段均有效的原始数据行。
+
+    不建立固定网格、不进行插值或外推，不修改数据库。
+    部分字段缺失或无效的数据行不参加计算，并输出统计信息。
+    """
+    first_casing_shoe_MD = validate_MD(first_casing_shoe_MD, "一开套管鞋 MD")
+    TD_MD = validate_MD(TD_MD, "TD_MD")
+    if not (0 < first_casing_shoe_MD <= TD_MD):
+        raise ValueError("要求 0 < 一开鞋深 <= TD_MD。")
+
+    data = well_data.loc[:, REQUIRED_COLUMNS].copy()
+
+    # 转为数值，SQL NULL、非数值文本等均不会进入有效数据行。
+    for column in REQUIRED_COLUMNS:
+        data[column] = pd.to_numeric(data[column], errors="coerce")
+
+    md_ok = np.isfinite(data["MD"]) & (data["MD"] >= 0)
+    if not md_ok.all():
+        raise ValueError("本井数据库存在非法 MD。")
+
+    data = data.loc[
+        (data["MD"] >= first_casing_shoe_MD) & (data["MD"] <= TD_MD)
+    ].copy()
+    data = data.sort_values("MD").set_index("MD", drop=False)
+    if data.index.has_duplicates:
+        raise ValueError("本井数据存在重复 MD。")
+
+    columns = ["TVD", "RHO_P", "RHO_C", "RHO_F"]
+    # 所有必要参数必须同时为有限正数。
+    good = np.isfinite(data[columns]) & (data[columns] > 0)
+    valid = good.all(axis=1)
+    excluded = int((~valid).sum())
+    for column in columns:
+        count = int((~good[column]).sum())
+        if count:
+            print(f"{column}：{count} 个已读取数据行缺失或无效。")
+
+    prepared = data.loc[valid].copy()
+    print(f"校核井段内已读取数据行：{len(data)}")
+    print(f"排除不完整或无效的数据行：{excluded}")
+    print(f"实际参与校核的有效数据行：{len(prepared)}")
+    if excluded:
+        print("注意：排除的行可能含有其他有效压力值，未纳入三项校核。")
+
+    if prepared.empty:
+        raise ValueError("指定井段内没有五个必要字段均有效的数据行。")
+
+    # 仅统计，不因采样间距而自动分段或补值。
+    if len(prepared) > 1:
+        gaps = np.diff(prepared.index.to_numpy(dtype=float))
+        i = int(np.argmax(gaps))
+        print(f"最大有效 MD 间距：{gaps[i]:.4f} m "
+              f"（{prepared.index[i]:.2f} 至 {prepared.index[i+1]:.2f} m）")
+
+    prepared["RHO_M"] = np.maximum(
+        prepared["RHO_P"] + delta_rho, prepared["RHO_C"]
+    )
+    prepared["RHO_FF"] = prepared["RHO_F"] - S_f
+    if not np.isfinite(prepared[["RHO_M", "RHO_FF"]].to_numpy()).all():
+        raise ValueError("计算得到的设计压力曲线存在非有限数值。")
+
+    return prepared
+
+
+# ============================================================
+# 第五部分：三项压力校核（沿用原程序计算公式）
+# ============================================================
+def normal_check(interval_data, RHO_M_max, S_g):
+    """正常作业防压裂：校核上一层实际套管鞋处。"""
+    RHO_FF_shoe = float(interval_data["RHO_FF"].iloc[0])
+
+    return bool(RHO_M_max + S_g <= RHO_FF_shoe)
+
+
+def differential_max(interval_data, RHO_M_max):
+    """压差卡钻：全井段采用同一最大钻井液密度，压力计算用 TVD。"""
+    delta_p = (
+        0.00981
+        * (RHO_M_max - interval_data["RHO_P"])
+        * interval_data["TVD"]
+    )
+
+    # 最大压差重复时取最浅 MD。
+    Dn_MD = float(delta_p.idxmax())
+    delta_p_max = float(delta_p.loc[Dn_MD])
+
+    return delta_p_max, Dn_MD
+
+
+def kick_check(interval_data, RHO_M_max, S_k):
+    """溢流关井防压裂：检查井段内全部深度点。"""
+    # 最大孔隙压力当量密度重复时取最浅 MD。
+    Dm_MD = float(interval_data["RHO_P"].idxmax())
+    Dm_TVD = float(interval_data.at[Dm_MD, "TVD"])
+
+    # 沿用原程序的溢流关井压力当量密度公式。
+    RHO_BAX = (
+        RHO_M_max
+        + Dm_TVD / interval_data["TVD"] * S_k
+    )
+
+    failure = RHO_BAX > interval_data["RHO_FF"]
+    failure_indices = interval_data.index[failure]
+
+    first_failure_MD = (
+        float(failure_indices[0]) if len(failure_indices) else None
+    )
+
+    return Dm_MD, first_failure_MD
+
+
+def check_actual_interval(well_data, current_shoe_MD, target_MD,
+                          S_g, S_k, delta_p_lim):
+    """
+    评价给定起点至目标鞋深的实际井段。
+    每次均重新提取该井段的最大钻井液密度及压力控制点。
+    """
+    if target_MD <= current_shoe_MD:
+        raise ValueError("本开目标鞋深必须深于上一开实际鞋深。")
+
+    interval_data = well_data.loc[current_shoe_MD:target_MD]
+
+    if (
+        interval_data.empty
+        or interval_data.index[0] != current_shoe_MD
+        or interval_data.index[-1] != target_MD
+    ):
+        raise ValueError("校核井段的起点或终点缺少完整有效数据，不进行插值或替代。")
+
+    RHO_M_max = float(interval_data["RHO_M"].max())
+
+    # 1. 正常作业防压裂。
+    normal_ok = normal_check(interval_data, RHO_M_max, S_g)
+
+    # 2. 压差卡钻。
+    delta_p_max, Dn_MD = differential_max(interval_data, RHO_M_max)
+    differential_ok = bool(delta_p_max <= delta_p_lim)
+
+    # 3. 溢流关井防压裂。
+    Dm_MD, first_failure_MD = kick_check(
+        interval_data, RHO_M_max, S_k
+    )
+    kick_ok = first_failure_MD is None
+
+    return {
+        "RHO_M_max": RHO_M_max,
+        "normal_ok": normal_ok,
+        "differential_ok": differential_ok,
+        "kick_ok": kick_ok,
+        "delta_p_max": delta_p_max,
+        "Dn_MD": Dn_MD,
+        "Dm_MD": Dm_MD,
+        "kick_failure_MD": first_failure_MD
+    }
+
+
+def pressure_passed(check):
+    """三项压力校核必须全部通过。"""
+    return (
+        check["normal_ok"]
+        and check["differential_ok"]
+        and check["kick_ok"]
+    )
+
+
+# ============================================================
+# 第六部分：人工鞋深不合理时，重新计算合理鞋深
+# ============================================================
+def find_reasonable_shoe(well_data, current_shoe_MD, manual_shoe_MD,
+                         S_g, S_k, delta_p_lim):
+    """
+    调用前应已确认人工鞋深未通过校核。
+    从人工鞋深的前一个有效 MD 向浅部逐点搜索。
+
+    每个候选点均重新计算三项压力条件。
+    返回深于当前实际鞋深且通过全部校核的最深 MD。
+    若不存在这样的点，返回 None。
+    """
+    # 只选取起点与人工目标鞋深之间的真实有效 MD。
+    candidate_MDs = well_data.index[
+        (well_data.index > current_shoe_MD) &
+        (well_data.index < manual_shoe_MD)
+    ]
+    for candidate_MD in reversed(candidate_MDs):
+        candidate_MD = float(candidate_MD)
+
+        check = check_actual_interval(
+            well_data,
+            current_shoe_MD,
+            candidate_MD,
+            S_g,
+            S_k,
+            delta_p_lim
+        )
+
+        if pressure_passed(check):
+            return candidate_MD
+
+    return None
+
+
+# ============================================================
+# 第七部分：人工井身结构逐开校核及修正
+# ============================================================
+def evaluate_manual_design(well_data, manual_casing_shoe_MDs, TD_MD,
+                           S_g, S_k, delta_p_lim):
+    """
+    一开直接采用人工鞋深。
+    二开及以后从上一开最终采用的鞋深出发，校核本开人工鞋深。
+    合理则保留，不合理则修正。
+    如果无合理鞋深，停止实际递推，剩余开次标记为未校核。
+    """
+    shoes, TD_MD = validate_depth_parameters(
+        manual_casing_shoe_MDs, TD_MD
+    )
+
+    # 沿用原程序对人工鞋深精确匹配的要求。
+    # 不使用邻近深度替代，也不将数据缺失误判为压力条件不通过。
+    if len(shoes) > 1:
+        missing_shoes = [f"第 {i} 开 MD={MD:.2f} m"
+                         for i, MD in enumerate(shoes, 1)
+                         if MD not in well_data.index]
+        if missing_shoes:
+            raise ValueError(
+                "以下人工鞋深缺少完整有效数据：" + "、".join(missing_shoes)
+                + "；请核实数据或重新指定有效鞋深，本程序不插值、不自动吸附。"
+            )
+
+    results = []
+
+    # 1. 一开套管鞋由人工确定，不进行自动压力校核。
+    current_shoe_MD = shoes[0]
+
+    results.append({
+        "section_no": 1,
+        "start_MD": 0.0,
+        "manual_shoe_MD": current_shoe_MD,
+        "normal_ok": None,
+        "differential_ok": None,
+        "kick_ok": None,
+        "evaluation": "人工给定",
+        "actual_shoe_MD": current_shoe_MD
+    })
+
+    stopped = False
+    message = ""
+
+    # 2. 从二开开始，按照人工设计的开次顺序逐开校核。
+    for section_no, manual_shoe_MD in enumerate(shoes[1:], start=2):
+
+        # 上一开无法确定实际鞋深，后续开次不能继续计算。
+        if stopped:
+            results.append({
+                "section_no": section_no,
+                "start_MD": None,
+                "manual_shoe_MD": manual_shoe_MD,
+                "normal_ok": None,
+                "differential_ok": None,
+                "kick_ok": None,
+                "evaluation": "未校核（无有效计算起点）",
+                "actual_shoe_MD": None
+            })
+            continue
+
+        # 3. 从上一开最终实际鞋深开始，校核本开人工设计深度。
+        check = check_actual_interval(
+            well_data,
+            current_shoe_MD,
+            manual_shoe_MD,
+            S_g,
+            S_k,
+            delta_p_lim
+        )
+
+        if pressure_passed(check):
+            # 三项校核全部通过：保留人工设计鞋深。
+            actual_shoe_MD = manual_shoe_MD
+            evaluation = "合理"
+
+        else:
+            # 任一项校核不通过：重新计算本开合理鞋深。
+            actual_shoe_MD = find_reasonable_shoe(
+                well_data,
+                current_shoe_MD,
+                manual_shoe_MD,
+                S_g,
+                S_k,
+                delta_p_lim
+            )
+
+            if actual_shoe_MD is None:
+                evaluation = "不合理，无法修正"
+            else:
+                evaluation = "不合理，已修正"
+
+        # 4. 保存本开人工目标深度的三项校核结果及最终采用深度。
+        # normal_ok 等字段对应人工目标井段，不是修正井段。
+        # 修正深度只有在三项校核全部通过时才会被采用。
+        results.append({
+            "section_no": section_no,
+            "start_MD": current_shoe_MD,
+            "manual_shoe_MD": manual_shoe_MD,
+            "normal_ok": check["normal_ok"],
+            "differential_ok": check["differential_ok"],
+            "kick_ok": check["kick_ok"],
+            "evaluation": evaluation,
+            "actual_shoe_MD": actual_shoe_MD
+        })
+
+        # 5. 无法找到合理鞋深时，不允许强行向下递推。
+        if actual_shoe_MD is None:
+            stopped = True
+            message = (
+                f"第 {section_no} 开无法找到深于当前鞋深的合理有效 MD，"
+                "后续开次缺少有效计算起点。"
+            )
+            continue
+
+        # 6. 关键：下一开从本开最终采用鞋深开始，
+        # 而不是从未通过校核的人工鞋深开始。
+        current_shoe_MD = actual_shoe_MD
+
+    # 7. 人工开次用尽后，检查是否达到原设计终深。
+    complete = current_shoe_MD == TD_MD
+
+    if not stopped:
+        if complete:
+            message = "已完成逐开校核，最终采用鞋深达到设计终深。"
+        else:
+            message = (
+                "已完成全部人工开次的校核，修正后的井身结构"
+                "未达到设计终深；本程序不自动增加开次。"
+            )
+
+    return pd.DataFrame(results), complete, message
+
+
+# ============================================================
+# 第八部分：输出人工井身结构校核及修正结果
+# ============================================================
+def print_results(db_path, well_id, result_df, TD_MD, complete, message):
+    """仅输出逐开校核结果、最终采用鞋深和总体状态。"""
+
+    def depth_text(MD):
+        return "—" if pd.isna(MD) else f"{MD:.2f}"
+
+    def check_text(value):
+        if pd.isna(value):
+            return "—"
+        return "通过" if bool(value) else "未通过"
+
+    table = result_df.copy()
+
+    for column in ["start_MD", "manual_shoe_MD", "actual_shoe_MD"]:
+        table[column] = table[column].map(depth_text)
+
+    # 三项压力状态均对应“实际起点至人工目标鞋深”的井段。
+    for column in ["normal_ok", "differential_ok", "kick_ok"]:
+        table[column] = table[column].map(check_text)
+
+    table = table.rename(columns={
+        "section_no": "开次",
+        "start_MD": "计算起点MD(m)",
+        "manual_shoe_MD": "人工鞋深MD(m)",
+        "normal_ok": "正常防压裂",
+        "differential_ok": "压差卡钻",
+        "kick_ok": "关井防压裂",
+        "evaluation": "评价结果",
+        "actual_shoe_MD": "最终鞋深MD(m)"
+    })
+
+    print("\n" + "=" * 80)
+    print(f"本井数据库：{db_path}")
+    print(f"本井井号：{well_id}")
+    print("人工井身结构逐开三压力校核及修正")
+    print("=" * 80)
+
+    with pd.option_context(
+        "display.unicode.east_asian_width", True,
+        "display.unicode.ambiguous_as_wide", True
+    ):
+        print(table.to_string(index=False))
+
+    manual_shoes = result_df["manual_shoe_MD"].tolist()
+    actual_shoes = result_df["actual_shoe_MD"].dropna().tolist()
+
+    def section_text(mask):
+        sections = result_df.loc[mask, "section_no"].tolist()
+        return "、".join(f"第 {n} 开" for n in sections) or "无"
+
+    reasonable = result_df["evaluation"] == "合理"
+    unreasonable = result_df["evaluation"].str.startswith("不合理")
+    unchecked = result_df["evaluation"].str.startswith("未校核")
+
+    print("\n" + "-" * 80)
+    print(f"人工设计开次：{len(manual_shoes)} 开")
+    print(f"合理开次：{section_text(reasonable)}")
+    print(f"不合理开次：{section_text(unreasonable)}")
+    print(f"后续未校核开次：{section_text(unchecked)}")
+    print("一开：人工给定，未进行自动压力校核。")
+
+    print("\n人工设计套管鞋 MD(m)：")
+    print(" → ".join(depth_text(MD) for MD in manual_shoes))
+
+    print("最终采用套管鞋 MD(m)：")
+    print(" → ".join(depth_text(MD) for MD in actual_shoes))
+
+    print(f"\n设计终深 TD_MD：{TD_MD:.2f} m")
+    print(f"最终采用最深鞋深 MD：{actual_shoes[-1]:.2f} m")
+    print(f"距设计终深：{MD_distance(TD_MD, actual_shoes[-1]):.2f} m")
+    print("是否达到设计终深：" + ("是" if complete else "否"))
+
+    print("\n评价结论：")
+    if len(manual_shoes) == 1:
+        print("方案仅有人工给定的一开，没有可自动校核的后续开次。")
+    elif unreasonable.any():
+        print("人工方案存在未满足三项压力条件的套管下入深度。")
+    else:
+        print("人工方案二开及以后均通过三项压力校核。")
+
+    print(message)
+    print("表中三项校核结果对应人工目标井段；已修正鞋深均通过三项校核。")
+    print("合理性仅指有效采样点满足本程序的三项压力条件；未采样或被排除的井段未经验证，不代表完整工程安全评价。")
+    print("=" * 80)
+
+
+# ============================================================
+# 第九部分：主程序入口
+# ============================================================
+def main():
+    try:
+        # 1. 读取原设计参数文件。
+        import design_parameters as dp
+
+        TD_MD = dp.TD_MD
+
+        S_g = finite_number(dp.S_g, "S_g")
+        S_f = finite_number(dp.S_f, "S_f")
+        S_k = finite_number(dp.S_k, "S_k")
+        delta_p_lim = finite_number(
+            dp.delta_p_lim, "delta_p_lim", positive=True
+        )
+        delta_rho = finite_number(dp.delta_rho, "delta_rho")
+
+        # 3. 校验人工设计井身结构。
+        shoes, TD_MD = validate_depth_parameters(
+            manual_casing_shoe_MDs, TD_MD
+        )
+
+        # 4. 只读本井数据库，建立用于校核的压力曲线。
+        db_path = get_current_db_path()
+        if len(shoes) == 1:
+            # 一开直接采用，不需要压力曲线。
+            well_data = pd.DataFrame()
+        else:
+            well_data = read_well_data(WELL_ID, db_path, TD_MD)
+            well_data = prepare_well_data(
+                well_data, shoes[0], TD_MD, delta_rho, S_f
+            )
+
+        # 5. 逐开校核并修正人工设计井身结构。
+        result_df, complete, message = evaluate_manual_design(
+            well_data,
+            shoes,
+            TD_MD,
+            S_g,
+            S_k,
+            delta_p_lim
+        )
+
+        # 6. 输出结果。
+        print_results(
+            db_path, WELL_ID, result_df, TD_MD, complete, message
+        )
+
+        # 退出码只表示修正后的方案是否达到设计终深，
+        # 不代表原人工方案全部通过。
+        return 0 if complete else 2
+
+    except (
+        ValueError, TypeError, AttributeError, ImportError,
+        OSError, sqlite3.Error, EOFError, KeyboardInterrupt
+    ) as exc:
+        print(f"\n人工井身结构校核未完成：{exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
