@@ -1,0 +1,228 @@
+"""本井井眼轨迹导入：按实际 MD 写入 TVD、INC、AZIM，不插值。"""
+
+import csv
+import math
+import sqlite3
+from contextlib import closing
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+# ==================== 第一部分：运行设置 ====================
+
+WELL_ID = "A01"
+FILE_PATH = Path(r"D:\ML\A01_trajectory.xlsx")  # 修改为实际轨迹文件路径
+SHEET_NAME = "Sheet1"
+OVERWRITE = False      # True：允许更新已有轨迹；False：冲突时报错
+AUTO_EXTEND_GRID = True  # 自动创建或延伸本井 MD 网格，不重建旧表
+
+# Excel/CSV 表头映射：右侧为实际文件的列名
+COLUMN_MAP = {
+    "MD": "MD",
+    "TVD": "TVD",
+    "INC": "INC",
+    "AZIM": "AZIM",
+}
+
+FIELDS = ("MD", "TVD", "INC", "AZIM")
+
+
+# ==================== 第二部分：读取与校验轨迹 ====================
+
+def _blank(value):
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _number(value, field, line):
+    if isinstance(value, bool) or _blank(value):
+        raise ValueError(f"第 {line} 行：{field} 缺失或无效")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"第 {line} 行：{field} 不是有效数值") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"第 {line} 行：{field} 必须是有限数值")
+    return number
+
+
+def _md(value, line, grid_step):
+    _number(value, "MD", line)
+    try:
+        md = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"第 {line} 行：MD 无效") from exc
+    if md < 0 or md % grid_step != 0:
+        raise ValueError(
+            f"第 {line} 行：MD={md} 不在 {grid_step} m 数据库网格上；"
+            "不自动四舍五入或移动深度"
+        )
+    result = float(md)
+    if Decimal(str(result)) != md:
+        raise ValueError(f"第 {line} 行：MD 无法精确转换为数据库深度")
+    return result
+
+
+def _parse_rows(rows, grid_step):
+    """按文件表头读取四列；完全空白的轨迹行跳过，部分缺失报错。"""
+    rows = iter(rows)
+    headers = next(rows, None)
+    if headers is None:
+        raise ValueError("轨迹文件为空")
+    headers = [str(x).strip() if x is not None else "" for x in headers]
+    indices = {}
+    for field in FIELDS:
+        name = COLUMN_MAP[field]
+        matches = [i for i, header in enumerate(headers) if header == name]
+        if len(matches) != 1:
+            raise ValueError(f"表头 {name!r} 必须存在且仅出现一次")
+        indices[field] = matches[0]
+
+    data = {}
+    for line, row in enumerate(rows, start=2):
+        values = [
+            row[indices[f]] if indices[f] < len(row) else None
+            for f in FIELDS
+        ]
+        if all(_blank(v) for v in values):
+            continue
+        # 允许文件中存在只有 MD、没有轨迹的网格行。
+        md = _md(values[0], line, grid_step)
+        if all(_blank(v) for v in values[1:]):
+            continue
+
+        tvd, inc, azim = (
+            _number(value, field, line)
+            for value, field in zip(values[1:], FIELDS[1:])
+        )
+        if not 0 <= inc <= 180:
+            raise ValueError(f"第 {line} 行：INC 必须在 0~180° 范围内")
+        if not 0 <= azim <= 360:
+            raise ValueError(f"第 {line} 行：AZIM 必须在 0~360° 范围内")
+
+        point = (tvd, inc, azim)
+        if md in data and data[md] != point:
+            raise ValueError(f"第 {line} 行：MD={md} 存在冲突的重复轨迹")
+        data[md] = point
+
+    if not data:
+        raise ValueError("文件没有完整有效的井眼轨迹数据")
+    return [(md, *data[md]) for md in sorted(data)]
+
+
+def read_trajectory(file_path, sheet_name, grid_step):
+    path = Path(file_path)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent / path
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到井眼轨迹文件：{path}")
+    suffix = path.suffix.lower()
+
+    if suffix == ".csv":
+        with path.open("r", encoding="utf-8-sig", newline="") as f:
+            return _parse_rows(csv.reader(f), grid_step)
+
+    if suffix == ".xlsx":
+        from openpyxl import load_workbook
+        workbook = load_workbook(path, read_only=True, data_only=True)
+        try:
+            if sheet_name not in workbook.sheetnames:
+                raise ValueError(f"Excel 中不存在工作表：{sheet_name}")
+            rows = workbook[sheet_name].iter_rows(values_only=True)
+            return _parse_rows(rows, grid_step)
+        finally:
+            workbook.close()
+
+    raise ValueError("仅支持 .xlsx 和 UTF-8 编码的 .csv 文件")
+
+
+# ==================== 第三部分：写入本井数据库 ====================
+
+def import_trajectory(well_id, file_path, sheet_name="Sheet1",
+                      overwrite=False, auto_extend_grid=True):
+    import current_well_database as db
+
+    if not isinstance(well_id, str) or not well_id.strip():
+        raise ValueError("井号不能为空")
+    well_id = well_id.strip()
+    if "\x00" in well_id or well_id.lower().startswith("sqlite_"):
+        raise ValueError("井号不合法")
+    if not isinstance(overwrite, bool) or not isinstance(auto_extend_grid, bool):
+        raise ValueError("overwrite 和 auto_extend_grid 必须为布尔值")
+
+    # 所有源数据先校验，再执行数据库操作。
+    data = read_trajectory(file_path, sheet_name, db.MD_STEP)
+    path = Path(db.DB_PATH).resolve()
+    if auto_extend_grid:
+        # 复用建库模块的公开函数。缺表时新建，深度不足时延伸。
+        # 绝不调用会删除已有井表的 create_md_grid()。
+        db.extend_md_grid(well_id, [data[-1][0]])
+
+    if not path.is_file():
+        raise FileNotFoundError(f"本井数据库不存在：{path}")
+    table = '"' + well_id.replace('"', '""') + '"'
+    stats = {"valid": len(data), "updated": 0, "unchanged": 0}
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw",
+                                  uri=True, timeout=30)) as conn:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (well_id,)
+            ).fetchone() is None:
+                raise ValueError(f"本井井表不存在：{well_id}")
+
+            columns = {r[1].casefold()
+                       for r in conn.execute(f"PRAGMA table_info({table})")}
+            if not {f.casefold() for f in FIELDS} <= columns:
+                raise ValueError("本井井表缺少 MD、TVD、INC 或 AZIM 字段")
+
+            pending = []
+            for md, tvd, inc, azim in data:
+                old = conn.execute(
+                    f"SELECT TVD, INC, AZIM FROM {table} WHERE MD=?",
+                    (md,)
+                ).fetchone()
+                if old is None:
+                    raise ValueError(f"本井网格缺少 MD={md:.2f} m，导入已回滚")
+
+                new = (tvd, inc, azim)
+                if old == new:
+                    stats["unchanged"] += 1
+                    continue
+
+                # 默认保护已存在的轨迹，允许补齐与旧数据相容的空字段。
+                if not overwrite and any(
+                    a is not None and a != b for a, b in zip(old, new)
+                ):
+                    raise ValueError(
+                        f"MD={md:.2f} m 已有轨迹与输入数据冲突；"
+                        "本次轨迹写入已回滚。确认数据后可设置 OVERWRITE=True"
+                    )
+                pending.append((*new, md))
+
+            conn.executemany(
+                f"UPDATE {table} SET TVD=?, INC=?, AZIM=? WHERE MD=?",
+                pending
+            )
+            stats["updated"] = len(pending)
+
+    print("\n井眼轨迹导入完成")
+    print(f"本井井号：{well_id}")
+    print(f"数据库：{path}")
+    print(f"有效轨迹点：{stats['valid']}")
+    print(f"实际更新点：{stats['updated']}")
+    print(f"原值相同点：{stats['unchanged']}")
+    print(f"轨迹测深范围：{data[0][0]:.2f} ~ {data[-1][0]:.2f} m")
+    return stats
+
+
+# ==================== 第四部分：程序入口 ====================
+
+if __name__ == "__main__":
+    import_trajectory(
+        well_id=WELL_ID,
+        file_path=FILE_PATH,
+        sheet_name=SHEET_NAME,
+        overwrite=OVERWRITE,
+        auto_extend_grid=AUTO_EXTEND_GRID,
+    )
