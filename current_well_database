@@ -1,0 +1,525 @@
+"""创建本井数据库
+
+设计：
+1. 独立 SQLite 文件：current_well.db。
+2. 一井一表；表名为 well_id。
+3. 各井表在邻井字段基础上仅增加两个业务字段：
+4. 最大 MD 向上取整至 0.01 m。
+5. create_md_grid：整井重建。
+6. extend_md_grid：只向更深处扩展 MD，保留已有数据。
+7. 已有井表自动补齐新字段；旧 risk_point 和描述字段不会被直接删除，
+8. 本模块只负责数据库、表及深度网格；业务值由输入模块写入。
+"""
+
+import hashlib
+import re
+import sqlite3
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
+from pathlib import Path
+from uuid import uuid4
+
+# 本井数据库独立存放在本脚本所在目录，避免覆盖邻井数据库。
+# 若项目统一使用 connection.py，也可改成：
+# from connection import CURRENT_WELL_DB_PATH as DB_PATH
+DB_PATH = Path(__file__).resolve().parent / "current_well.db"
+
+MD_STEP = Decimal("0.01")
+BATCH_SIZE = 10_000
+
+
+def _normalize_well_id(well_id):
+    """检查并规范化井号。"""
+    if not isinstance(well_id, str):
+        raise ValueError("well_id 必须是字符串")
+
+    well_id = well_id.strip()
+    if not well_id:
+        raise ValueError("well_id 不能为空")
+    if "\x00" in well_id:
+        raise ValueError("well_id 不能包含空字符")
+    if well_id.lower().startswith("sqlite_"):
+        raise ValueError("well_id 不能以 SQLite 保留前缀 sqlite_ 开头")
+
+    return well_id
+
+
+def _quote_identifier(name):
+    """安全引用 SQLite 表名和索引名，支持中文及特殊字符。"""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _make_tvd_index_name(well_id):
+    """使用井号哈希生成整个数据库内独立的 TVD 索引名。"""
+    digest = hashlib.sha1(well_id.encode("utf-8")).hexdigest()[:12]
+    return f"idx_tvd_{digest}"
+
+
+def _get_max_md_and_index(md_values):
+    """检查 MD 并获取最大深度及对应 0.01 m 网格编号。"""
+    try:
+        iterator = iter(md_values)
+    except TypeError as exc:
+        raise ValueError("md_values 必须是可迭代的 MD 数值集合") from exc
+
+    max_md = None
+    for value in iterator:
+        if value is None:
+            continue
+
+        try:
+            md = Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError(f"非法 MD 值：{value!r}") from exc
+
+        if not md.is_finite():
+            raise ValueError(f"MD 必须为有限数值：{value!r}")
+        if md < 0:
+            raise ValueError(f"MD 不能小于 0：{value!r}")
+
+        if max_md is None or md > max_md:
+            max_md = md
+
+    if max_md is None:
+        raise ValueError("数据中没有有效的 MD")
+
+    max_index = int(
+        (max_md / MD_STEP).to_integral_value(rounding=ROUND_CEILING)
+    )
+    return max_md, max_index
+
+
+def _existing_table(conn, well_id):
+    """检查井表是否存在，并阻止仅大小写不同的井名发生冲突。"""
+    row = conn.execute(
+        """
+        SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name = ? COLLATE NOCASE
+        """,
+        (well_id,),
+    ).fetchone()
+
+    if row is not None and row[0] != well_id:
+        raise ValueError(
+            f'井号 "{well_id}" 与已有井表 "{row[0]}" 仅大小写不同，'
+            "SQLite 会将其视为同一表"
+        )
+    return row is not None
+
+
+def _create_empty_well_table(conn, well_id, create_index=True):
+    """创建井表及 TVD 索引；新增风险等级与必封点标记。"""
+    table = _quote_identifier(well_id)
+
+    conn.execute(f"""
+        CREATE TABLE {table} (
+            MD REAL NOT NULL PRIMARY KEY,
+            TVD REAL,
+            INC REAL,
+            AZIM REAL,
+            AC REAL,
+            GR REAL,
+            DEN REAL,
+            Lith TEXT,
+            geol_time TEXT,
+            VSH REAL,
+            AC_usm REAL,
+            DT_S REAL,
+            NU_D REAL,
+            NU_S REAL,
+            E_D REAL,
+            E_S REAL,
+            UCS REAL,
+            ST REAL,
+            FANG REAL,
+            Poro REAL,
+            BIOT REAL,
+            Coh REAL,
+            hard REAL,
+            Da REAL,
+            Ab REAL,
+            Over_P REAL,
+            SHmax REAL,
+            Shmin REAL,
+            P_p REAL,
+            RHO_P REAL,
+            P_c REAL,
+            RHO_C REAL,
+            P_f REAL,
+            RHO_F REAL,
+            section_no INTEGER,
+            bit_size REAL,
+            casing_size REAL,
+            hanger_type TEXT,
+            risk_level INTEGER
+                CHECK (risk_level IS NULL OR
+                       (typeof(risk_level) = 'integer' AND risk_level >= 1)),
+                -- 风险等级：1、2、3、4、5 等正整数；无记录为 NULL
+            mandatory_seal_point INTEGER NOT NULL DEFAULT 0
+                CHECK (mandatory_seal_point IN (0, 1)) -- 必封点：1=是、0=否
+        )
+    """)
+
+    if create_index:
+        index = _quote_identifier(_make_tvd_index_name(well_id))
+        conn.execute(f"CREATE INDEX {index} ON {table} (TVD)")
+
+
+
+# 旧版 TEXT 必封点标记中，仅明确的“是/否”可安全转换。
+_TRUE_VALUES = {"1", "1.0", "是", "有", "true", "yes", "y"}
+_FALSE_VALUES = {"0", "0.0", "否", "无", "false", "no", "n", ""}
+
+
+def _flag_sql_expr(column):
+    """将已验证的旧 TEXT 必封点值转换为 SQLite INTEGER SQL 表达式。"""
+    quoted = _quote_identifier(column)
+    value = f"LOWER(TRIM(CAST({quoted} AS TEXT)))"
+    yes_values = ", ".join("'" + item + "'" for item in sorted(_TRUE_VALUES))
+    return f"CASE WHEN {value} IN ({yes_values}) THEN 1 ELSE 0 END"
+
+
+# 仅转换能准确判定为正整数的历史风险等级，例如 "1"、"2"、"3.0"。
+# 不擅自把“低/中/高”映射到 1~5，因为没有明确的对应标准。
+_RISK_INTEGER_TEXT = re.compile(r"\+?[0-9]+(?:\.0+)?\Z")
+_SQLITE_MAX_INTEGER = 2**63 - 1
+
+
+def _validate_legacy_risk_value(well_id, value):
+    """在迁移前验证旧风险等级，防止 SQLite CAST 悄悄把文本转成 0。"""
+    if value is None:
+        return
+
+    text = str(value).strip()
+    if not _RISK_INTEGER_TEXT.fullmatch(text):
+        raise ValueError(
+            f'井表 "{well_id}" 的 risk_level 存在非数字等级 {value!r}；'
+            "请先按业务标准明确转换成正整数，或改为 NULL。"
+            "本次升级已回滚，不会自动猜测“低/中/高”对应的数字。"
+        )
+
+    digits = text.lstrip("+").partition(".")[0].lstrip("0") or "0"
+    if (len(digits) > 19 or int(digits) < 1
+            or int(digits) > _SQLITE_MAX_INTEGER):
+        raise ValueError(
+            f'井表 "{well_id}" 的 risk_level 存在超范围等级 {value!r}；'
+            "风险等级必须是 SQLite 可存储的正整数。本次升级已回滚。"
+        )
+
+
+def _rebuild_legacy_well_table(conn, well_id):
+    """将历史风险等级、必封点字段迁移至整数类型，并保留旧测井数据。
+
+    旧风险等级只接受 NULL 或可无歧义转换的正整数文本；
+    无法确认的中文等级不自动映射。此函数应置于事务中调用。
+    """
+    table = _quote_identifier(well_id)
+    old_info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    old_columns = {row[1].casefold(): row[1] for row in old_info}
+
+    risk_name = old_columns.get("risk_level")
+    if risk_name is not None:
+        for (value,) in conn.execute(
+            f"SELECT DISTINCT {_quote_identifier(risk_name)} FROM {table}"
+        ):
+            _validate_legacy_risk_value(well_id, value)
+
+    mandatory_name = old_columns.get("mandatory_seal_point")
+    if mandatory_name is not None:
+        for (value,) in conn.execute(
+            f"SELECT DISTINCT {_quote_identifier(mandatory_name)} FROM {table}"
+        ):
+            if value is None:
+                continue
+            if str(value).strip().lower() not in _TRUE_VALUES | _FALSE_VALUES:
+                raise ValueError(
+                    f'井表 "{well_id}" 的 mandatory_seal_point 存在旧值 {value!r}，'
+                    "无法确认是否必封点。本次升级已回滚，请核实该值后再迁移。"
+                )
+
+    temp_name = f"__well_upgrade_{uuid4().hex}"
+    quoted_temp = _quote_identifier(temp_name)
+    _create_empty_well_table(conn, temp_name, create_index=False)
+
+    new_info = conn.execute(f"PRAGMA table_info({quoted_temp})").fetchall()
+    new_columns = [row[1] for row in new_info]
+    new_names = {name.casefold() for name in new_columns}
+
+    # 为兼容老井表保留旧风险点和描述字段，不从中推断风险等级。
+    legacy_names = {"risk_point", "risk_description", "seal_description"}
+    unknown = set(old_columns) - new_names - legacy_names
+    if unknown:
+        raise ValueError(
+            f'井表 "{well_id}" 含有未定义字段 {sorted(unknown)}；'
+            "为避免重建时遗失自定义数据，本次升级已回滚。"
+        )
+
+    for info in old_info:
+        name = info[1]
+        if name.casefold() not in legacy_names:
+            continue
+        datatype = info[2].strip().upper()
+        if datatype not in {"", "TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB"}:
+            raise ValueError(f"旧字段 {name!r} 的类型无法安全迁移：{datatype!r}")
+        conn.execute(
+            f"ALTER TABLE {quoted_temp} "
+            f"ADD COLUMN {_quote_identifier(name)} {datatype or 'TEXT'}"
+        )
+        new_columns.append(name)
+
+    # 重建前记录自定义索引/触发器，重建完成后恢复。
+    objects = conn.execute(
+        """
+        SELECT type, sql FROM sqlite_master
+        WHERE tbl_name = ?
+          AND type IN ('index', 'trigger')
+          AND sql IS NOT NULL
+        """,
+        (well_id,),
+    ).fetchall()
+
+    expressions = []
+    for name in new_columns:
+        old_name = old_columns.get(name.casefold())
+        if name.casefold() == "risk_level":
+            if old_name is None:
+                expressions.append("NULL")
+            else:
+                # 数据已验证为正整数或 NULL，此转换不会错配中文/小数等级。
+                quoted = _quote_identifier(old_name)
+                expressions.append(f"CAST(TRIM(CAST({quoted} AS TEXT)) AS INTEGER)")
+        elif name.casefold() == "mandatory_seal_point":
+            expressions.append(_flag_sql_expr(old_name) if old_name else "0")
+        elif old_name:
+            expressions.append(_quote_identifier(old_name))
+        else:
+            expressions.append("NULL")
+
+    joined_columns = ", ".join(_quote_identifier(col) for col in new_columns)
+    joined_expr = ", ".join(expressions)
+    conn.execute(
+        f"INSERT INTO {quoted_temp} ({joined_columns}) "
+        f"SELECT {joined_expr} FROM {table}"
+    )
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {quoted_temp} RENAME TO {table}")
+
+    for _type, sql in objects:
+        conn.execute(sql)
+
+    index_name = _make_tvd_index_name(well_id)
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+        (index_name,),
+    ).fetchone():
+        index = _quote_identifier(index_name)
+        conn.execute(f"CREATE INDEX {index} ON {table} (TVD)")
+
+
+def _ensure_extra_columns(conn, well_id):
+    """补齐/转换整数风险等级与必封点标记，保留已有测井及历史描述。"""
+    table = _quote_identifier(well_id)
+    old_info = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    columns = {row[1].casefold(): row for row in old_info}
+
+    risk = columns.get("risk_level")
+    mandatory = columns.get("mandatory_seal_point")
+    risk_needs_rebuild = (
+        risk is not None and risk[2].strip().upper() != "INTEGER"
+    )
+    mandatory_needs_rebuild = (
+        mandatory is not None and mandatory[2].strip().upper() != "INTEGER"
+    )
+
+    if risk_needs_rebuild or mandatory_needs_rebuild:
+        _rebuild_legacy_well_table(conn, well_id)
+        return int(risk is None or risk_needs_rebuild) + int(
+            mandatory is None or mandatory_needs_rebuild
+        )
+
+    added = 0
+    if risk is None:
+        conn.execute(
+            f"ALTER TABLE {table} ADD COLUMN risk_level INTEGER "
+            "CHECK (risk_level IS NULL OR "
+            "(typeof(risk_level) = 'integer' AND risk_level >= 1))"
+        )
+        added += 1
+
+    if mandatory is None:
+        conn.execute(
+            f"ALTER TABLE {table} ADD COLUMN mandatory_seal_point "
+            "INTEGER NOT NULL DEFAULT 0 CHECK (mandatory_seal_point IN (0, 1))"
+        )
+        added += 1
+
+    return added
+
+
+def upgrade_existing_tables():
+    """升级已有井表的风险等级和必封点标记，保留旧字段及已有测井数据。
+
+    只升级同时具有 MD、TVD 字段的井表，跳过非井表。
+    可重复运行，已存在的列不会再次添加。
+    """
+    conn = _connect()
+    upgraded_tables = 0
+    added_columns = 0
+
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            names = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+                if not row[0].lower().startswith("sqlite_")
+            ]
+
+            for well_id in names:
+                quoted_table = _quote_identifier(well_id)
+                columns = {
+                    row[1].casefold()
+                    for row in conn.execute(
+                        f"PRAGMA table_info({quoted_table})"
+                    )
+                }
+                if not {"md", "tvd"}.issubset(columns):
+                    continue
+
+                count = _ensure_extra_columns(conn, well_id)
+                if count:
+                    upgraded_tables += 1
+                    added_columns += count
+    finally:
+        conn.close()
+
+    if added_columns:
+        print(
+            f"已升级 {upgraded_tables} 张本井表，"
+            f"共补充/转换 {added_columns} 个字段；原始测井数据保留"
+        )
+
+    return upgraded_tables
+
+def _insert_md_range(conn, well_id, start_index, end_index):
+    """按整数编号批量写入 MD，避免逐次浮点加法的累积误差。"""
+    if start_index > end_index:
+        return 0
+
+    table = _quote_identifier(well_id)
+    sql = f"INSERT INTO {table} (MD) VALUES (?)"
+    batch = []
+
+    for i in range(start_index, end_index + 1):
+        md = float(Decimal(i) * MD_STEP)
+        batch.append((md,))
+
+        if len(batch) >= BATCH_SIZE:
+            conn.executemany(sql, batch)
+            batch.clear()
+
+    if batch:
+        conn.executemany(sql, batch)
+
+    return end_index - start_index + 1
+
+
+def _connect():
+    """打开本井数据库；不存在时自动创建文件所在目录。"""
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(DB_PATH, timeout=30)
+
+
+def create_database():
+    """初始化本井数据库，并安全升级已有井表的新增字段。"""
+    conn = _connect()
+    try:
+        conn.execute("SELECT 1")
+    finally:
+        conn.close()
+
+    upgrade_existing_tables()
+    print(f"本井数据库初始化完成：{DB_PATH}")
+
+
+def create_md_grid(well_id, md_values):
+    """整井重建：删除该井旧表并生成新的 0.01 m MD 网格。
+
+    注意：会清除本井此井号下之前所有数据！
+    新 MD 在删除旧表之前完成校验；建表与批量写入在事务内完成。
+    """
+    well_id = _normalize_well_id(well_id)
+    max_md, max_index = _get_max_md_and_index(md_values)
+    table = _quote_identifier(well_id)
+
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _existing_table(conn, well_id)
+            conn.execute(f"DROP TABLE IF EXISTS {table}")
+            _create_empty_well_table(conn, well_id)
+            added = _insert_md_range(conn, well_id, 0, max_index)
+    finally:
+        conn.close()
+
+    max_grid_md = Decimal(max_index) * MD_STEP
+    print(
+        f"本井 {well_id} 数据表已重建："
+        f"0.00 ~ {max_grid_md:.2f} m，"
+        f"原始最大 MD = {max_md} m，"
+        f"共 {added} 个深度点"
+    )
+    return added
+
+
+def extend_md_grid(well_id, md_values):
+    """随钻延伸：仅补入新的 MD 网格行，保留旧有测井等数据。
+
+    井表尚不存在时自动创建，且从 0.00 m 开始填充。
+    当新最大 MD 不超过原网格最大 MD 时不作改动。
+    """
+    well_id = _normalize_well_id(well_id)
+    max_md, max_index = _get_max_md_and_index(md_values)
+    table = _quote_identifier(well_id)
+
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            if not _existing_table(conn, well_id):
+                _create_empty_well_table(conn, well_id)
+                start_index = 0
+            else:
+                _ensure_extra_columns(conn, well_id)
+                row = conn.execute(f"SELECT MAX(MD) FROM {table}").fetchone()
+                old_max_md = row[0]
+
+                if old_max_md is None:
+                    start_index = 0
+                else:
+                    old_index = int(
+                        (Decimal(str(old_max_md)) / MD_STEP)
+                        .to_integral_value(rounding=ROUND_HALF_UP)
+                    )
+                    start_index = old_index + 1
+
+            added = _insert_md_range(
+                conn, well_id, start_index, max_index
+            )
+    finally:
+        conn.close()
+
+    max_grid_md = Decimal(max_index) * MD_STEP
+    print(
+        f"本井 {well_id} MD 网格扩展完成："
+        f"新输入最大 MD = {max_md} m（网格覆盖至 {max_grid_md:.2f} m），"
+        f"新增 {added} 个深度点，原有数据保留"
+    )
+    return added
+
+
+if __name__ == "__main__":
+    create_database()
