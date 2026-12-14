@@ -1,0 +1,357 @@
+"""邻井30个业务字段按MD导入本井：6个小波平滑，24个直接复制。
+
+简化版：直接对按MD排序的有效数据序列进行小波处理，
+不限制MD采样间隔，不进行自动分段、重采样或插值。
+"""
+
+import sqlite3
+import math
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+import pywt
+from scipy.ndimage import convolve1d
+
+
+# ==================== 运行设置 ====================
+
+NEIGHBOR_WELL_ID = "A01"  # 邻井井号，按实际井表名称修改
+CURRENT_WELL_ID = "A01"   # 本井井号，按实际井表名称修改
+
+OVERWRITE_PRESSURE = True   # 六个压力字段：重新平滑后覆盖已有值
+OVERWRITE_DIRECT = True     # 其余24个字段：新有效数据覆盖旧值
+
+
+PRESSURE_FIELDS = (
+    "P_p", "RHO_P",
+    "P_c", "RHO_C",
+    "P_f", "RHO_F",
+)
+
+DIRECT_FIELDS = (
+    "AC", "GR", "DEN",
+    "Lith", "geol_time",
+    "VSH", "AC_usm", "DT_S",
+    "NU_D", "NU_S", "E_D", "E_S",
+    "UCS", "ST", "FANG", "Poro", "BIOT", "Coh",
+    "hard", "Da", "Ab",
+    "Over_P", "SHmax", "Shmin",
+)
+TEXT_FIELDS = ("Lith", "geol_time")
+TRANSFER_FIELDS = DIRECT_FIELDS + PRESSURE_FIELDS
+PROTECTED_FIELDS = (
+    "MD", "TVD", "INC", "AZIM",
+    "section_no", "bit_size", "casing_size", "hanger_type",
+    "risk_level", "mandatory_seal_point",
+)
+
+WAVELET = "db4"
+LEVEL = 7
+BATCH_SIZE = 10_000
+
+
+def _quote_identifier(name):
+    """安全引用 SQLite 井表名称。"""
+    if not isinstance(name, str):
+        raise ValueError("井号必须是字符串")
+    name = name.strip()
+    if not name or "\x00" in name or name.lower().startswith("sqlite_"):
+        raise ValueError("井号不合法")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _check_table(conn, well_id, required_fields):
+    """要求指定井表已存在，且含有所需字段。"""
+    table = _quote_identifier(well_id)
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+        (well_id.strip(),),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"井表不存在：{well_id}")
+    fields = {r[1].casefold() for r in conn.execute(f"PRAGMA table_info({table})")}
+    missing = [f for f in ("MD", *required_fields) if f.casefold() not in fields]
+    if missing:
+        raise ValueError(f"井表 {well_id} 缺少字段：{missing}")
+    return table
+
+
+def wavelet_smooth(x, wavelet=WAVELET, level=LEVEL):
+    """保留原有的零相位、平移不变小波低频重构算法。"""
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 1 or not np.all(np.isfinite(x)):
+        raise ValueError("小波输入必须是一维有限数值序列")
+    if not isinstance(level, (int, np.integer)) or level < 0:
+        raise ValueError("level 必须是非负整数")
+
+    h = np.array(pywt.Wavelet(wavelet).dec_lo)
+    g = np.correlate(h, h, mode="full") / 2
+
+    filtered = x.copy()
+    if len(filtered) < 2:
+        return filtered
+
+    for j in range(level):
+        step = 2 ** j
+        kernel = np.zeros((len(g) - 1) * step + 1)
+        kernel[::step] = g
+        filtered = convolve1d(filtered, kernel, mode="mirror")
+
+    if not np.all(np.isfinite(filtered)):
+        raise ValueError("小波处理产生非有限数值")
+    return filtered
+
+
+def smooth_pressure_column(md, values, wavelet=WAVELET, level=LEVEL):
+    """按 MD 顺序直接平滑有效数据，保留原始有效位置。
+
+    将采样间隔近似视为一致，不分段、不重采样、不插值。
+    """
+    md = np.asarray(md, dtype=float)
+    values = np.asarray(values, dtype=float)
+
+    if md.ndim != 1 or values.shape != md.shape:
+        raise ValueError("MD 与字段数据长度不一致")
+    if not np.all(np.isfinite(md)) or np.any(md < 0):
+        raise ValueError("存在非法 MD")
+    if np.any(np.diff(md) <= 0):
+        raise ValueError("MD 必须严格递增")
+
+    filtered = np.full(values.shape, np.nan)
+    valid = np.isfinite(values)
+
+    if not np.any(valid):
+        return filtered, None
+
+    x = values[valid]
+    y = wavelet_smooth(x, wavelet, level)
+    filtered[valid] = y
+
+    reduction = None
+    if len(x) > 1:
+        before = np.sqrt(np.mean(np.diff(x) ** 2))
+        after = np.sqrt(np.mean(np.diff(y) ** 2))
+        if before > 0:
+            reduction = float((1 - after / before) * 100)
+
+    return filtered, reduction
+
+
+def _numeric_value(value, field, md):
+    """无效非有限数值不导入；非法非数值内容报错，整个事务回滚。"""
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field} 在 MD={md} 处存在非法数值：{value!r}") from exc
+    return value if math.isfinite(value) else None
+
+
+def _direct_value(value, field, md):
+    if field in TEXT_FIELDS:
+        if not isinstance(value, str):
+            raise ValueError(f"{field} 在 MD={md} 处不是文本：{value!r}")
+        # 不转换岩性、地层年代文本；空白文本视为缺失。
+        return value if value.strip() else None
+    return _numeric_value(value, field, md)
+
+
+def _transfer(
+    neighbor_well_id,
+    current_well_id,
+    fields,
+    wavelet=WAVELET,
+    level=LEVEL,
+    overwrite=False,
+    *,
+    pressure_overwrite=None,
+    neighbor_db_path=None,
+    current_db_path=None,
+):
+    """按字段独立处理，并在一个事务内更新已有本井网格。"""
+    if not isinstance(level, (int, np.integer)) or level < 0:
+        raise ValueError("level 必须是非负整数")
+    pywt.Wavelet(wavelet)
+    if not isinstance(overwrite, bool):
+        raise ValueError("overwrite 必须为 True 或 False")
+    if pressure_overwrite is None:
+        pressure_overwrite = overwrite
+    if not isinstance(pressure_overwrite, bool):
+        raise ValueError("pressure_overwrite 必须为 True 或 False")
+
+    if neighbor_db_path is None:
+        from connection import DB_PATH
+        neighbor_db_path = DB_PATH
+    if current_db_path is None:
+        from current_well_database import DB_PATH
+        current_db_path = DB_PATH
+
+    source = Path(neighbor_db_path).resolve()
+    target = Path(current_db_path).resolve()
+    if not source.is_file() or not target.is_file():
+        raise FileNotFoundError("邻井或本井数据库不存在，请先初始化数据库")
+    if source.samefile(target):
+        raise ValueError("邻井和本井数据库不能是同一文件")
+
+    stats = {}
+
+    # 邻井只读事务保证所有字段来自同一数据库快照。
+    # 本井单一写事务保证任一字段出错时，所有字段一起回滚。
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro",
+                                 uri=True, timeout=30)) as src:
+        with closing(sqlite3.connect(target.as_uri() + "?mode=rw",
+                                     uri=True, timeout=30)) as dst:
+            with src, dst:
+                src.execute("BEGIN")
+                source_table = _check_table(src, neighbor_well_id, fields)
+                dst.execute("BEGIN IMMEDIATE")
+                target_table = _check_table(dst, current_well_id, fields)
+
+                for field in fields:
+                    mode = "wavelet" if field in PRESSURE_FIELDS else "direct"
+                    overwrite_field = pressure_overwrite if mode == "wavelet" else overwrite
+                    info = {
+                        "overwrite": overwrite_field,
+                        "method": mode,
+                        "valid_points": 0,
+                        "updated_points": 0,
+                        "reduction_pct": None,
+                    }
+                    stats[field] = info
+                    # 只读取该字段有值的行，各字段有效MD可以不同。
+                    query = (
+                        f"SELECT MD, {field} FROM {source_table} "
+                        f"WHERE {field} IS NOT NULL ORDER BY MD"
+                    )
+                    update = f"UPDATE {target_table} SET {field} = ? WHERE MD = ?"
+                    if not overwrite_field:
+                        update += f" AND {field} IS NULL"
+
+                    cursor = src.execute(query)
+                    if mode == "direct":
+                        # 直接导入：分批读取、分批写入，不平滑、不插值。
+                        while True:
+                            rows = cursor.fetchmany(BATCH_SIZE)
+                            if not rows:
+                                break
+                            batch = []
+                            for md, value in rows:
+                                value = _direct_value(value, field, md)
+                                if value is not None:
+                                    batch.append((value, md))
+                            info["valid_points"] += len(batch)
+                            if batch:
+                                info["updated_points"] += dst.executemany(
+                                    update, batch
+                                ).rowcount
+                    else:
+                        # 小波处理：按 MD 顺序提取该字段有效数值，直接小波平滑。
+                        rows = cursor.fetchall()
+                        if not rows:
+                            continue
+                        md = np.asarray([r[0] for r in rows], dtype=float)
+                        values = np.asarray(
+                            [_numeric_value(r[1], field, r[0]) for r in rows],
+                            dtype=float,
+                        )
+                        del rows
+                        filtered, reduction = smooth_pressure_column(
+                            md, values, wavelet, level,
+                        )
+                        valid = np.flatnonzero(np.isfinite(filtered))
+                        info["valid_points"] = int(valid.size)
+                        info["reduction_pct"] = reduction
+                        # 仅写入邻井原始有效 MD，不填充空行。
+                        for start in range(0, len(valid), BATCH_SIZE):
+                            batch = [
+                                (float(filtered[i]), float(md[i]))
+                                for i in valid[start:start + BATCH_SIZE]
+                            ]
+                            info["updated_points"] += dst.executemany(
+                                update, batch
+                            ).rowcount
+
+    print(f"邻井 {neighbor_well_id} -> 本井 {current_well_id}")
+    print(f"邻井数据库：{source}")
+    print(f"本井数据库：{target}")
+    print(f"小波：{wavelet}，层数：{level}")
+    print(f"三压力覆盖：{pressure_overwrite}，其他字段覆盖：{overwrite}")
+    for field, info in stats.items():
+        label = "小波平滑" if info["method"] == "wavelet" else "直接导入"
+        message = (
+            f"{field} [{label}]：有效点 {info['valid_points']}，"
+            f"写入点 {info['updated_points']}"
+        )
+        skipped = info["valid_points"] - info["updated_points"]
+        if info["overwrite"]:
+            info["unmatched_points"] = skipped
+            message += f"，MD未匹配点 {skipped}"
+        else:
+            message += f"，跳过点 {skipped}（已有值或MD未匹配）"
+        if info["method"] == "wavelet":
+            reduction = info["reduction_pct"]
+            message += "，波动降幅 " + (
+                "无法计算" if reduction is None else f"{reduction:.2f}%"
+            )
+        print(message)
+        if info["method"] == "wavelet" and info["valid_points"] and not info["updated_points"]:
+            print(f"  注意：{field} 未写入任何数据，请检查本井MD网格及覆盖设置。")
+    print(f"全部完成：共更新 {sum(v['updated_points'] for v in stats.values())} 个字段值")
+    return stats
+
+
+def transfer_neighbor_data(
+    neighbor_well_id,
+    current_well_id,
+    wavelet=WAVELET,
+    level=LEVEL,
+    overwrite=False,
+    *,
+    pressure_overwrite=None,
+    neighbor_db_path=None,
+    current_db_path=None,
+):
+    """统一导入30个业务字段：24个直接导入，6个小波平滑。
+
+    仅更新已有本井MD；邻井空值不覆盖本井，不插值、不新增MD。
+    overwrite=False 时，仅填补本井SQL NULL；True 时允许覆盖
+    30个业务字段的已有值，但仍不会主动清除邻井无数据的位置。
+    pressure_overwrite 可单独指定六个压力字段的覆盖规则；
+    为 None 时沿用 overwrite，以兼容原调用方式。
+    MD、轨迹、井身结构、风险字段均不修改。
+    """
+    return _transfer(
+        neighbor_well_id, current_well_id, TRANSFER_FIELDS,
+        wavelet, level, overwrite,
+        pressure_overwrite=pressure_overwrite,
+        neighbor_db_path=neighbor_db_path,
+        current_db_path=current_db_path,
+    )
+
+
+def transfer_pressure_data(
+    neighbor_well_id,
+    current_well_id,
+    wavelet=WAVELET,
+    level=LEVEL,
+    overwrite=False,
+    *,
+    neighbor_db_path=None,
+    current_db_path=None,
+):
+    """兼容旧接口：仅处理并导入六个压力及当量密度字段。"""
+    return _transfer(
+        neighbor_well_id, current_well_id, PRESSURE_FIELDS,
+        wavelet, level, overwrite,
+        neighbor_db_path=neighbor_db_path,
+        current_db_path=current_db_path,
+    )
+
+
+if __name__ == "__main__":
+    transfer_neighbor_data(
+        neighbor_well_id=NEIGHBOR_WELL_ID,
+        current_well_id=CURRENT_WELL_ID,
+        overwrite=OVERWRITE_DIRECT,
+        pressure_overwrite=OVERWRITE_PRESSURE,
+    )
